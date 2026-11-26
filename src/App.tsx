@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { BrowserRouter as Router, Routes, Route, Link } from "react-router-dom";
+import { BrowserRouter as Router, Routes, Route, Link, useLocation } from "react-router-dom";
 import AdminPanel from "./components/AdminPanel";
 import ChatWidget from "./components/ChatWidget";
 import HistoryView from "./components/HistoryView";
@@ -16,6 +16,7 @@ import { OCALogo, BotAvatar } from "./components/BrandAssets";
 import { motion, AnimatePresence } from "motion/react";
 import { auth } from "./firebase";
 import { signInWithPopup, GoogleAuthProvider, signOut, onAuthStateChanged, User as FirebaseUser, signInWithCustomToken } from "firebase/auth";
+import { loadAnalyticsFromRuntime, trackPageView, trackEvent } from "./lib/analytics";
 
 class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean; error: Error | null }> {
   constructor(props: { children: React.ReactNode }) {
@@ -71,6 +72,7 @@ function LandingPage() {
     try {
       const provider = new GoogleAuthProvider();
       await signInWithPopup(auth, provider);
+      trackEvent("lumen_login", { surface: "landing" });
     } catch (err) {
       console.error("Login failed:", err);
     }
@@ -359,14 +361,27 @@ export default function App() {
 }
 
 function AppContent() {
-  const queryParams = new URLSearchParams(window.location.search);
-  const isWidgetRoute = window.location.pathname.startsWith("/widget") || 
-                        window.location.pathname.startsWith("/activity") || 
-                        window.location.pathname.startsWith("/lti");
-  const isWidgetPlanner = window.location.pathname === "/widget/planner" || 
-                          window.location.pathname === "/widget-planner" ||
-                          (window.location.pathname === "/widget" && queryParams.get("view") === "planner");
-  const isPlannerRoute = window.location.pathname === "/study-planner" || isWidgetPlanner;
+  const location = useLocation();
+  const [analyticsReady, setAnalyticsReady] = useState(false);
+  const queryParams = new URLSearchParams(location.search);
+  const isWidgetRoute = location.pathname.startsWith("/widget") || 
+                        location.pathname.startsWith("/activity") || 
+                        location.pathname.startsWith("/lti");
+  const isWidgetPlanner = location.pathname === "/widget/planner" || 
+                          location.pathname === "/widget-planner" ||
+                          (location.pathname === "/widget" && queryParams.get("view") === "planner");
+  const isPlannerRoute = location.pathname === "/study-planner" || isWidgetPlanner;
+
+  useEffect(() => {
+    loadAnalyticsFromRuntime().finally(() => {
+      setAnalyticsReady(true);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!analyticsReady) return;
+    trackPageView(location.pathname + location.search, document.title);
+  }, [analyticsReady, location.pathname, location.search]);
 
   useEffect(() => {
     const syncSession = async () => {

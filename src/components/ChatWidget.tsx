@@ -17,6 +17,7 @@ import MediaCarousel from "./MediaCarousel";
 import { CitationDot, SourcesFooter, preprocessCitationMarkdown } from "./CitationComponents";
 import { AudioToolsModal } from "./AudioToolsModal";
 import { AudioPlayerCard } from "./AudioPlayerCard";
+import { trackEvent } from "../lib/analytics";
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -53,6 +54,7 @@ interface Persona {
   system_prompt: string;
   greeting_message?: string;
   icon?: string;
+  visibleInChat?: boolean;
 }
 
 function MessageFilesAndCarousel({ msg, previousMsg }: { msg: Message; previousMsg?: Message }) {
@@ -150,7 +152,23 @@ export default function ChatWidget({ forceOpen = false, isWidget = false }: { fo
   const [isSessionHistoryOpen, setIsSessionHistoryOpen] = useState(false);
   const [isAudioToolsOpen, setIsAudioToolsOpen] = useState(false);
 
+  const prevIsOpenRef = useRef(isOpen);
+  useEffect(() => {
+    if (isOpen && !prevIsOpenRef.current) {
+      trackEvent("lumen_widget_open", {
+        surface: isWidget ? "embed_widget" : "floating_widget",
+        unit: unit || "global",
+      });
+    }
+    prevIsOpenRef.current = isOpen;
+  }, [isOpen, isWidget, unit]);
+
   const handleAudioGeneratedForChat = async (audioDoc: any) => {
+    trackEvent("lumen_audio_added_to_chat", {
+      word_count: audioDoc.wordCount,
+      voice_name: audioDoc.voiceName,
+      surface: isWidget ? "widget" : "chat",
+    });
     const textContent = `Here is the audio version of **${audioDoc.fileName}** read by ${audioDoc.voiceName} (${audioDoc.wordCount.toLocaleString()} words).`;
     const newMsg: Message = {
       role: "model",
@@ -686,6 +704,7 @@ export default function ChatWidget({ forceOpen = false, isWidget = false }: { fo
     try {
       const provider = new GoogleAuthProvider();
       await signInWithPopup(auth, provider);
+      trackEvent("lumen_login", { surface: isWidget ? "widget" : "chat" });
     } catch (err) {
       console.error("Login failed:", err);
     }
@@ -814,6 +833,15 @@ export default function ChatWidget({ forceOpen = false, isWidget = false }: { fo
     setInput("");
     setFiles([]);
     setIsLoading(true);
+
+    const hasFiles = Boolean(userMessage.files && userMessage.files.length > 0);
+    trackEvent(hasFiles ? "lumen_feedback_submitted" : "lumen_chat_message_sent", {
+      unit: unit || "global",
+      persona: selectedPersonaId || "default",
+      has_files: hasFiles,
+      file_count: userMessage.files?.length || 0,
+      theme: userMessage.themeName || undefined,
+    });
 
     try {
       let responseText = "";
@@ -1205,7 +1233,10 @@ If the information doesn't directly answer the question, briefly explain what wa
         <div className="flex items-center gap-1.5 flex-shrink-0">
           {/* AI Tools (Document to Audio) button */}
           <button
-            onClick={() => setIsAudioToolsOpen(true)}
+            onClick={() => {
+              trackEvent("lumen_audio_tool_open", { surface: isWidget ? "widget" : "chat" });
+              setIsAudioToolsOpen(true);
+            }}
             className="flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider transition-all flex-shrink-0 bg-white hover:bg-oca-blue-tint/50 text-oca-blue border border-oca-blue/20 cursor-pointer shadow-2xs"
             title="AI Tools: Convert Document to Audio"
           >
@@ -1425,28 +1456,34 @@ If the information doesn't directly answer the question, briefly explain what wa
 
       {/* Input */}
       <div className="p-4 bg-white border-t border-gray-200">
-        {personasEnabled && personas.length > 0 && (
-          <div className="mb-3 flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
-            <div className="flex flex-shrink-0 items-center gap-1 p-1 bg-gray-50 rounded-lg border border-gray-100">
-              <Bot size={14} className="text-gray-400 ml-1" />
-              <select 
-                value={selectedPersonaId || ""} 
-                onChange={(e) => setSelectedPersonaId(e.target.value || null)}
-                className="bg-transparent border-none text-[10px] font-bold text-gray-600 focus:ring-0 outline-none pr-6 py-0.5"
-              >
-                <option value="">Standard Lumen</option>
-                {personas.map(p => (
-                  <option key={p.id} value={p.persona_id}>{p.display_name}</option>
-                ))}
-              </select>
+        {(() => {
+          const chatVisiblePersonas = personas.filter(p => p.visibleInChat !== false);
+          if (!personasEnabled || (chatVisiblePersonas.length === 0 && !activePersona)) return null;
+          return (
+            <div className="mb-3 flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
+              {chatVisiblePersonas.length > 0 && (
+                <div className="flex flex-shrink-0 items-center gap-1 p-1 bg-gray-50 rounded-lg border border-gray-100">
+                  <Bot size={14} className="text-gray-400 ml-1" />
+                  <select 
+                    value={selectedPersonaId || ""} 
+                    onChange={(e) => setSelectedPersonaId(e.target.value || null)}
+                    className="bg-transparent border-none text-[10px] font-bold text-gray-600 focus:ring-0 outline-none pr-6 py-0.5"
+                  >
+                    <option value="">Standard Lumen</option>
+                    {chatVisiblePersonas.map(p => (
+                      <option key={p.id} value={p.persona_id}>{p.display_name}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {activePersona && (
+                <div className="flex-shrink-0 px-2 py-1 bg-oca-blue-tint text-oca-blue rounded-full text-[10px] font-bold border border-oca-blue/20">
+                  Persona Active
+                </div>
+              )}
             </div>
-            {activePersona && (
-              <div className="flex-shrink-0 px-2 py-1 bg-oca-blue-tint text-oca-blue rounded-full text-[10px] font-bold border border-oca-blue/20">
-                Persona Active
-              </div>
-            )}
-          </div>
-        )}
+          );
+        })()}
         {mediaEnabled && files.length > 0 && (
           <div className="mb-3 space-y-2">
             <div className="flex flex-wrap gap-2">

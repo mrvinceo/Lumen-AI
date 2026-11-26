@@ -1,6 +1,6 @@
 import { DocumentProcessorServiceClient } from "@google-cloud/documentai";
 import { GoogleGenAI } from "@google/genai";
-import admin from "firebase-admin";
+import { initializeApp, getApps, getApp, type App } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import path from "path";
 import fs from "fs";
@@ -42,15 +42,39 @@ try {
   console.warn("[DocumentAI] Could not load firebase-applet-config.json:", err);
 }
 
+const configProjectId =
+  typeof firebaseConfig?.projectId === "string" &&
+  firebaseConfig.projectId.trim() &&
+  firebaseConfig.projectId !== "remixed-project-id"
+    ? firebaseConfig.projectId.trim()
+    : "";
+
+const configDatabaseId =
+  typeof firebaseConfig?.firestoreDatabaseId === "string" &&
+  firebaseConfig.firestoreDatabaseId.trim() &&
+  firebaseConfig.firestoreDatabaseId !== "remixed-firestore-database-id"
+    ? firebaseConfig.firestoreDatabaseId.trim()
+    : "";
+
+if (configProjectId) {
+  process.env.FIREBASE_PROJECT_ID ||= configProjectId;
+  process.env.GCLOUD_PROJECT ||= configProjectId;
+  process.env.GOOGLE_CLOUD_QUOTA_PROJECT ||= configProjectId;
+}
+
+export function getAdminApp(): App {
+  if (getApps().length > 0) {
+    return getApp();
+  }
+  return initializeApp(configProjectId ? { projectId: configProjectId } : undefined);
+}
+
 // Helper to get initialized Firestore instance for the configured named database
 export function getAdminFirestore() {
-  if (admin.apps.length === 0) {
-    admin.initializeApp({
-      projectId: firebaseConfig?.projectId || "gen-lang-client-0701859835"
-    });
-  }
-  const dbId = firebaseConfig?.firestoreDatabaseId;
-  return dbId ? getFirestore(dbId) : getFirestore();
+  const app = getAdminApp();
+  return configDatabaseId && configDatabaseId !== "(default)"
+    ? getFirestore(app, configDatabaseId)
+    : getFirestore(app);
 }
 
 // Local in-memory / file cache for config

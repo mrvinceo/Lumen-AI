@@ -17,6 +17,7 @@ import {
 import { AudioPlayerCard } from "./AudioPlayerCard";
 import { db } from "../firebase";
 import { collection, query, where, getDocs, doc, setDoc, deleteDoc } from "firebase/firestore";
+import { trackEvent } from "../lib/analytics";
 
 export interface VoiceOption {
   id: string;
@@ -418,6 +419,11 @@ export function AudioToolsModal({
       };
 
       setCompletedDoc(newDoc);
+      trackEvent("lumen_audio_generated", {
+        word_count: newDoc.wordCount,
+        voice_id: newDoc.voiceId,
+        file_type: newDoc.fileType,
+      });
 
       // Save to client Firestore in background if authenticated
       try {

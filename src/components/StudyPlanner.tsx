@@ -9,6 +9,7 @@ import { Calendar, FileText, Download, ArrowLeft, Loader2, Sparkles, AlertCircle
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { jsPDF } from "jspdf";
+import { trackEvent } from "../lib/analytics";
 
 export default function StudyPlanner({ isWidget = false }: { isWidget?: boolean }) {
   const [searchParams] = useSearchParams();
@@ -135,6 +136,12 @@ The resulting document should be in the form of a report rather than conversatio
       }
 
       setGeneratedReport(text);
+      trackEvent("lumen_study_schedule_generated", {
+        unit: unit || "General",
+        weeks,
+        project_number: projectNumber,
+        surface: isWidget ? "widget_planner" : "study_planner",
+      });
 
       // Always save to localStorage as a fallback backup
       try {

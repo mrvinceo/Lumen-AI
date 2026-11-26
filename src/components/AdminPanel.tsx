@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "motion/react";
-import { FolderPlus, RefreshCw, Trash2, ExternalLink, CheckCircle, AlertCircle, Loader2, LogIn, ArrowLeft, Code, Copy, Palette, Plus, GraduationCap, Eye, X, Bot, ClipboardList, Activity, Check, Search, BookOpen, AlertTriangle, Pencil, FileText, Sparkles, Cpu, Layers, Table, Sliders, Shield, Database } from "lucide-react";
+import { FolderPlus, RefreshCw, Trash2, ExternalLink, CheckCircle, AlertCircle, Loader2, LogIn, ArrowLeft, Code, Copy, Palette, Plus, GraduationCap, Eye, EyeOff, X, Bot, ClipboardList, Activity, Check, Search, BookOpen, AlertTriangle, Pencil, FileText, Sparkles, Cpu, Layers, Table, Sliders, Shield, Database, BarChart3, Send, ChevronLeft, ChevronRight, Filter } from "lucide-react";
 import { db, auth, handleFirestoreError, OperationType } from "../firebase";
 import { collection, addDoc, getDocs, deleteDoc, doc, updateDoc, serverTimestamp, query, orderBy, setDoc, where, writeBatch, vector, getDoc, onSnapshot } from "firebase/firestore";
 import { signInWithPopup, GoogleAuthProvider } from "firebase/auth";
 import { getEmbeddings } from "../lib/gemini";
 import { Link } from "react-router-dom";
 import { OCALogo } from "./BrandAssets";
+import { isValidGaId, isValidGtmId, reconfigureAnalytics, trackEvent, getAnalyticsConfig } from "../lib/analytics";
 
 interface Folder {
   id: string;
@@ -81,6 +82,7 @@ interface Persona {
   system_prompt: string;
   greeting_message?: string;
   icon?: string;
+  visibleInChat?: boolean;
 }
 
 interface Activity {
@@ -187,11 +189,30 @@ export default function AdminPanel() {
   const [editingTheme, setEditingTheme] = useState<FeedbackTheme | null>(null);
   const [newMoodleUnitCode, setNewMoodleUnitCode] = useState("");
   
+  const ITEMS_PER_PAGE = 15;
+
+  // Popover modal visibility states
+  const [isAddFolderModalOpen, setIsAddFolderModalOpen] = useState(false);
+  const [isPersonaModalOpen, setIsPersonaModalOpen] = useState(false);
+  const [isActivityModalOpen, setIsActivityModalOpen] = useState(false);
+  const [isMoodleModalOpen, setIsMoodleModalOpen] = useState(false);
+  const [isThemeModalOpen, setIsThemeModalOpen] = useState(false);
+
+  // Knowledge Base filtering & pagination
+  const [folderTypeFilter, setFolderTypeFilter] = useState<"all" | "is_persona" | "not_persona" | "staff_only" | "units">("all");
+  const [folderSearchQuery, setFolderSearchQuery] = useState("");
+  const [folderPage, setFolderPage] = useState(1);
+  const [personaPage, setPersonaPage] = useState(1);
+  const [activityPage, setActivityPage] = useState(1);
+  const [moodlePage, setMoodlePage] = useState(1);
+  const [themePage, setThemePage] = useState(1);
+
   // Persona form state
   const [newPersonaId, setNewPersonaId] = useState("");
   const [newPersonaName, setNewPersonaName] = useState("");
   const [newPersonaPrompt, setNewPersonaPrompt] = useState("");
   const [newPersonaGreeting, setNewPersonaGreeting] = useState("");
+  const [newPersonaVisibleInChat, setNewPersonaVisibleInChat] = useState(true);
   
   // Persona editing state
   const [editingPersona, setEditingPersona] = useState<Persona | null>(null);
@@ -277,10 +298,19 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
   const [isTestingDocAi, setIsTestingDocAi] = useState(false);
   const [docAiTestResult, setDocAiTestResult] = useState<any>(null);
 
+  // Google Analytics 4 & Google Tag Manager state
+  const [gaMeasurementIdInput, setGaMeasurementIdInput] = useState("");
+  const [gtmContainerIdInput, setGtmContainerIdInput] = useState("");
+  const [analyticsEnabledInput, setAnalyticsEnabledInput] = useState(true);
+  const [analyticsTrackWidgetsInput, setAnalyticsTrackWidgetsInput] = useState(true);
+  const [analyticsSource, setAnalyticsSource] = useState<string>("unconfigured");
+  const [isSavingAnalytics, setIsSavingAnalytics] = useState(false);
+
   useEffect(() => {
     let unsubscribeSettings: (() => void) | null = null;
     let unsubscribeStats: (() => void) | null = null;
     let unsubscribeDocAi: (() => void) | null = null;
+    let unsubscribeAnalytics: (() => void) | null = null;
 
     const unsubscribeAuth = auth.onAuthStateChanged(async (user) => {
       setUser(user);
@@ -310,8 +340,9 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
         fetchPersonas();
         fetchActivities();
         fetchDocAiStatus();
+        fetchAnalyticsConfig();
         
-        // Real-time listeners for global settings, Document AI, and stats
+        // Real-time listeners for global settings, Document AI, Analytics, and stats
         unsubscribeSettings = onSnapshot(doc(db, "settings", "rate_limit"), (snapshot) => {
           if (snapshot.exists()) {
             setGlobalRateLimit(snapshot.data().value);
@@ -330,6 +361,18 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
           }
         }, (err) => {
           console.warn("DocAI settings listener failed:", err.message);
+        });
+
+        unsubscribeAnalytics = onSnapshot(doc(db, "settings", "google_analytics"), (snapshot) => {
+          if (snapshot.exists()) {
+            const data = snapshot.data();
+            if (data.gaMeasurementId !== undefined) setGaMeasurementIdInput(data.gaMeasurementId || "");
+            if (data.gtmContainerId !== undefined) setGtmContainerIdInput(data.gtmContainerId || "");
+            if (data.enabled !== undefined) setAnalyticsEnabledInput(Boolean(data.enabled));
+            if (data.trackWidgets !== undefined) setAnalyticsTrackWidgetsInput(Boolean(data.trackWidgets));
+          }
+        }, (err) => {
+          console.warn("Analytics settings listener failed:", err.message);
         });
 
         unsubscribeStats = onSnapshot(doc(db, "stats", "daily_usage"), (snapshot) => {
@@ -366,6 +409,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
       unsubscribeAuth();
       if (unsubscribeSettings) unsubscribeSettings();
       if (unsubscribeDocAi) unsubscribeDocAi();
+      if (unsubscribeAnalytics) unsubscribeAnalytics();
       if (unsubscribeStats) unsubscribeStats();
       window.removeEventListener("message", handleOAuthMessage);
     };
@@ -416,9 +460,13 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
       }
 
       // 2. Server API save for backend synchronization
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : "";
       const res = await fetch("/api/document-ai/config", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({
           processorId: docAiProcessorInput.trim(),
           location: docAiLocationInput.trim(),
@@ -440,6 +488,136 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
     } finally {
       setIsSavingDocAi(false);
     }
+  };
+
+  const fetchAnalyticsConfig = async () => {
+    try {
+      const res = await fetch("/api/analytics/config");
+      if (res.ok) {
+        const data = await res.json();
+        setGaMeasurementIdInput(data.gaMeasurementId || "");
+        setGtmContainerIdInput(data.gtmContainerId || "");
+        setAnalyticsEnabledInput(data.enabled !== false);
+        setAnalyticsTrackWidgetsInput(data.trackWidgets !== false);
+        setAnalyticsSource(data.source || "unconfigured");
+      }
+    } catch (err) {
+      console.warn("Failed to fetch analytics config:", err);
+    }
+  };
+
+  const handleSaveAnalyticsConfig = async () => {
+    const cleanGa = gaMeasurementIdInput.trim().toUpperCase();
+    const cleanGtm = gtmContainerIdInput.trim().toUpperCase();
+
+    if (cleanGa && !isValidGaId(cleanGa)) {
+      showNotification("Invalid GA4 Measurement ID. Expected format: G-XXXXXXXXXX", "error");
+      return;
+    }
+    if (cleanGtm && !isValidGtmId(cleanGtm)) {
+      showNotification("Invalid GTM Container ID. Expected format: GTM-XXXXXXX", "error");
+      return;
+    }
+
+    setIsSavingAnalytics(true);
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) {
+        throw new Error("Please sign in as an administrator to save analytics settings.");
+      }
+
+      const res = await fetch("/api/analytics/config", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          gaMeasurementId: cleanGa,
+          gtmContainerId: cleanGtm,
+          enabled: analyticsEnabledInput,
+          trackWidgets: analyticsTrackWidgetsInput,
+        }),
+      });
+
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || "Failed to save analytics configuration");
+      }
+
+      // Mirror into Firestore settings/google_analytics with admin token
+      try {
+        await setDoc(doc(db, "settings", "google_analytics"), {
+          gaMeasurementId: cleanGa,
+          gtmContainerId: cleanGtm,
+          enabled: analyticsEnabledInput,
+          trackWidgets: analyticsTrackWidgetsInput,
+          updatedAt: new Date(),
+        }, { merge: true });
+      } catch (fsErr: any) {
+        console.warn("Client Firestore save for analytics skipped:", fsErr.message);
+      }
+
+      setGaMeasurementIdInput(cleanGa);
+      setGtmContainerIdInput(cleanGtm);
+      setAnalyticsSource("saved_config");
+
+      reconfigureAnalytics({
+        gaMeasurementId: cleanGa,
+        gtmContainerId: cleanGtm,
+        enabled: analyticsEnabledInput,
+        trackWidgets: analyticsTrackWidgetsInput,
+        source: "saved_config",
+      }, true);
+
+      showNotification("Google Analytics & Tag Manager settings saved and applied live!", "success");
+    } catch (err: any) {
+      console.error("Save analytics config error:", err);
+      showNotification(err.message || "Failed to save analytics configuration", "error");
+    } finally {
+      setIsSavingAnalytics(false);
+    }
+  };
+
+  const handleSendTestAnalyticsEvent = () => {
+    const cleanGa = gaMeasurementIdInput.trim().toUpperCase();
+    const cleanGtm = gtmContainerIdInput.trim().toUpperCase();
+    if (!analyticsEnabledInput) {
+      showNotification("Analytics tracking is currently paused. Enable it first to send a test event.", "info");
+      return;
+    }
+    if (!cleanGa && !cleanGtm) {
+      showNotification("Enter a GA4 Measurement ID or GTM Container ID first.", "info");
+      return;
+    }
+    if ((cleanGa && !isValidGaId(cleanGa)) || (cleanGtm && !isValidGtmId(cleanGtm))) {
+      showNotification("Please fix the Measurement ID or Container ID format before testing.", "error");
+      return;
+    }
+
+    reconfigureAnalytics({
+      gaMeasurementId: cleanGa,
+      gtmContainerId: cleanGtm,
+      enabled: analyticsEnabledInput,
+      trackWidgets: analyticsTrackWidgetsInput,
+    }, false);
+
+    const active = getAnalyticsConfig();
+    if (!active.gaMeasurementId && !active.gtmContainerId) {
+      showNotification("No valid Analytics or Tag Manager ID is active.", "error");
+      return;
+    }
+
+    trackEvent("lumen_admin_test_event", {
+      surface: "admin_portal",
+      has_ga4: Boolean(active.gaMeasurementId),
+      has_gtm: Boolean(active.gtmContainerId),
+    });
+
+    showNotification(
+      "Test event 'lumen_admin_test_event' dispatched! Check GA4 DebugView or GTM Preview.",
+      "success"
+    );
   };
 
   const handleRunDocAiTest = async () => {
@@ -518,6 +696,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
       setNewActivityPersonas([]);
       setNewActivityLti(true);
       setEditingActivity(null);
+      setIsActivityModalOpen(false);
       fetchActivities();
     } catch (error) {
       console.error("Error saving activity:", error);
@@ -549,7 +728,17 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
     setNewActivitySystemPrompt(act.systemPrompt || "");
     setNewActivityPersonas(act.personaIds || []);
     setNewActivityLti(act.ltiEnabled !== false);
-    document.getElementById("activity-form-container")?.scrollIntoView({ behavior: "smooth" });
+    setIsActivityModalOpen(true);
+  };
+
+  const startCopyActivity = (act: Activity) => {
+    setEditingActivity(null);
+    setNewActivityName(`${act.name} (Copy)`);
+    setNewActivityDesc(act.description || "");
+    setNewActivitySystemPrompt(act.systemPrompt || "");
+    setNewActivityPersonas([...(act.personaIds || [])]);
+    setNewActivityLti(act.ltiEnabled !== false);
+    setIsActivityModalOpen(true);
   };
 
   const cancelEditActivity = () => {
@@ -559,6 +748,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
     setNewActivitySystemPrompt("");
     setNewActivityPersonas([]);
     setNewActivityLti(true);
+    setIsActivityModalOpen(false);
   };
 
   const toggleSelectPersona = (pId: string) => {
@@ -647,6 +837,8 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
       setNewFolderUnit("");
       setNewFolderPersona("");
       setNewFolderStaffOnly(false);
+      setIsAddFolderModalOpen(false);
+      setFolderPage(1);
       fetchFolders();
       showNotification(`Added "${newFolderName.trim()}" to folder list. Click 'Index Folder' to index.`, "success");
     } catch (error: any) {
@@ -762,6 +954,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
       });
       setNewThemeName("");
       setNewThemePrompt("");
+      setIsThemeModalOpen(false);
       fetchThemes();
       showNotification("Theme created successfully", "success");
     } catch (error) {
@@ -776,13 +969,14 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
     setEditingTheme(theme);
     setNewThemeName(theme.name);
     setNewThemePrompt(theme.prompt);
-    document.getElementById("theme-form-container")?.scrollIntoView({ behavior: "smooth" });
+    setIsThemeModalOpen(true);
   };
 
   const handleCancelEditTheme = () => {
     setEditingTheme(null);
     setNewThemeName("");
     setNewThemePrompt("");
+    setIsThemeModalOpen(false);
   };
 
   const handleUpdateTheme = async () => {
@@ -797,6 +991,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
       setEditingTheme(null);
       setNewThemeName("");
       setNewThemePrompt("");
+      setIsThemeModalOpen(false);
       fetchThemes();
       showNotification("Theme updated successfully", "success");
     } catch (error: any) {
@@ -844,6 +1039,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
         display_name: newPersonaName,
         system_prompt: newPersonaPrompt,
         greeting_message: newPersonaGreeting || null,
+        visibleInChat: newPersonaVisibleInChat,
         createdAt: serverTimestamp(),
       });
       console.log("setDoc successful");
@@ -851,6 +1047,8 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
       setNewPersonaName("");
       setNewPersonaPrompt("");
       setNewPersonaGreeting("");
+      setNewPersonaVisibleInChat(true);
+      setIsPersonaModalOpen(false);
       await fetchPersonas();
       showNotification("Persona created successfully", "success");
     } catch (error: any) {
@@ -882,9 +1080,24 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
     setNewPersonaName(persona.display_name);
     setNewPersonaPrompt(persona.system_prompt);
     setNewPersonaGreeting(persona.greeting_message || "");
-    
-    // Scroll to form
-    window.scrollTo({ top: document.getElementById('persona-form-container')?.offsetTop || 0, behavior: 'smooth' });
+    setNewPersonaVisibleInChat(persona.visibleInChat !== false);
+    setIsPersonaModalOpen(true);
+  };
+
+  const handleCopyPersona = (persona: Persona) => {
+    let candidateId = `${persona.persona_id}_copy`;
+    let counter = 2;
+    while (personas.some((p) => p.persona_id === candidateId)) {
+      candidateId = `${persona.persona_id}_copy_${counter}`;
+      counter++;
+    }
+    setEditingPersona(null);
+    setNewPersonaId(candidateId);
+    setNewPersonaName(`${persona.display_name} (Copy)`);
+    setNewPersonaPrompt(persona.system_prompt);
+    setNewPersonaGreeting(persona.greeting_message || "");
+    setNewPersonaVisibleInChat(persona.visibleInChat !== false);
+    setIsPersonaModalOpen(true);
   };
 
   const handleCancelEditPersona = () => {
@@ -893,6 +1106,8 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
     setNewPersonaName("");
     setNewPersonaPrompt("");
     setNewPersonaGreeting("");
+    setNewPersonaVisibleInChat(true);
+    setIsPersonaModalOpen(false);
   };
 
   const handleUpdatePersona = async () => {
@@ -903,6 +1118,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
         display_name: newPersonaName,
         system_prompt: newPersonaPrompt,
         greeting_message: newPersonaGreeting || null,
+        visibleInChat: newPersonaVisibleInChat,
         updatedAt: serverTimestamp(),
       });
       
@@ -914,6 +1130,26 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
       showNotification("Failed to update persona: " + error.message, "error");
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleTogglePersonaVisibility = async (persona: Persona) => {
+    const nextVisible = persona.visibleInChat === false ? true : false;
+    try {
+      await updateDoc(doc(db, "personas", persona.id), {
+        visibleInChat: nextVisible,
+        updatedAt: serverTimestamp(),
+      });
+      await fetchPersonas();
+      showNotification(
+        nextVisible
+          ? `"${persona.display_name}" is now visible in the Chat UI menu.`
+          : `"${persona.display_name}" is now Activity-only (hidden from Chat UI).`,
+        "info"
+      );
+    } catch (error: any) {
+      console.error("Error toggling persona visibility:", error);
+      showNotification("Failed to update persona visibility: " + (error.message || error), "error");
     }
   };
 
@@ -1131,6 +1367,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
       
       showNotification(`Successfully catalogued ${newMoodleUnitCode}`, "success");
       setNewMoodleUnitCode("");
+      setIsMoodleModalOpen(false);
       fetchMoodleUnits();
     } catch (error: any) {
       console.error("Moodle cataloguing error:", error);
@@ -1486,8 +1723,89 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
     );
   }
 
+  const normalizedFolderSearch = folderSearchQuery.trim().toLowerCase();
+  const filteredFolders = folders.filter((folder) => {
+    if (folderTypeFilter === "is_persona" && !folder.persona) return false;
+    if (folderTypeFilter === "not_persona" && Boolean(folder.persona)) return false;
+    if (folderTypeFilter === "staff_only" && folder.audience !== "staff") return false;
+    if (folderTypeFilter === "units") {
+      const unitVal = (folder.unit || "").trim().toLowerCase();
+      if (!unitVal || unitVal === "global") return false;
+    }
+    if (normalizedFolderSearch) {
+      const hay = `${folder.name} ${folder.unit || "global"} ${folder.persona || ""} ${folder.folderId}`.toLowerCase();
+      if (!hay.includes(normalizedFolderSearch)) return false;
+    }
+    return true;
+  });
+
+  const totalFolderPages = Math.max(1, Math.ceil(filteredFolders.length / ITEMS_PER_PAGE));
+  const safeFolderPage = Math.min(folderPage, totalFolderPages);
+  const paginatedFolders = filteredFolders.slice(
+    (safeFolderPage - 1) * ITEMS_PER_PAGE,
+    safeFolderPage * ITEMS_PER_PAGE
+  );
+
+  const totalPersonaPages = Math.max(1, Math.ceil(personas.length / ITEMS_PER_PAGE));
+  const safePersonaPage = Math.min(personaPage, totalPersonaPages);
+  const paginatedPersonas = personas.slice(
+    (safePersonaPage - 1) * ITEMS_PER_PAGE,
+    safePersonaPage * ITEMS_PER_PAGE
+  );
+
+  const totalActivityPages = Math.max(1, Math.ceil(activities.length / ITEMS_PER_PAGE));
+  const safeActivityPage = Math.min(activityPage, totalActivityPages);
+  const paginatedActivities = activities.slice(
+    (safeActivityPage - 1) * ITEMS_PER_PAGE,
+    safeActivityPage * ITEMS_PER_PAGE
+  );
+
+  const totalMoodlePages = Math.max(1, Math.ceil(moodleUnits.length / ITEMS_PER_PAGE));
+  const safeMoodlePage = Math.min(moodlePage, totalMoodlePages);
+  const paginatedMoodleUnits = moodleUnits.slice(
+    (safeMoodlePage - 1) * ITEMS_PER_PAGE,
+    safeMoodlePage * ITEMS_PER_PAGE
+  );
+
+  const totalThemePages = Math.max(1, Math.ceil(themes.length / ITEMS_PER_PAGE));
+  const safeThemePage = Math.min(themePage, totalThemePages);
+  const paginatedThemes = themes.slice(
+    (safeThemePage - 1) * ITEMS_PER_PAGE,
+    safeThemePage * ITEMS_PER_PAGE
+  );
+
   return (
     <div className="min-h-screen bg-gray-50 text-oca-blue font-sans">
+      <AnimatePresence>
+        {notification && (
+          <motion.div
+            initial={{ opacity: 0, y: -16 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -16 }}
+            className={cn(
+              "fixed top-20 right-6 z-[70] max-w-md px-5 py-3.5 rounded-2xl shadow-xl border-2 flex items-center gap-3 text-sm font-bold",
+              notification.type === "success"
+                ? "bg-emerald-50 text-emerald-900 border-emerald-300"
+                : notification.type === "error"
+                  ? "bg-red-50 text-red-900 border-red-300"
+                  : "bg-oca-blue-tint text-oca-blue border-oca-blue"
+            )}
+          >
+            {notification.type === "success" ? (
+              <CheckCircle size={18} className="text-emerald-600 shrink-0" />
+            ) : notification.type === "error" ? (
+              <AlertCircle size={18} className="text-red-600 shrink-0" />
+            ) : (
+              <AlertCircle size={18} className="text-oca-blue shrink-0" />
+            )}
+            <span className="flex-1">{notification.message}</span>
+            <button onClick={() => setNotification(null)} className="p-1 hover:bg-black/5 rounded-lg">
+              <X size={14} />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       <nav className="bg-white border-b-2 border-oca-blue px-6 py-4 sticky top-0 z-50">
         <div className="max-w-7xl mx-auto flex items-center justify-between">
           <div className="flex items-center gap-8">
@@ -1517,7 +1835,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
       </nav>
 
       <div className="max-w-7xl mx-auto px-6 py-12">
-        <header className="mb-12 flex items-center justify-between">
+        <header className="mb-8 flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
             <Link to="/" className="text-oca-verdigris hover:text-oca-blue flex items-center gap-2 text-xs font-black uppercase tracking-widest mb-4">
               <ArrowLeft size={14} />
@@ -1526,114 +1844,96 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
             <h1 className="text-4xl font-black uppercase tracking-tight text-oca-blue mb-2">Knowledge Base</h1>
             <p className="text-gray-500 font-medium">Manage Google Drive folders and index documents for the OCA chatbot.</p>
           </div>
-          <button 
-            onClick={handleConnectDrive}
-            className={cn("px-8 py-4 rounded-2xl font-black uppercase tracking-widest flex items-center gap-3 transition-all shadow-lg active:scale-95 border-2", 
-              tokens ? "bg-white text-oca-verdigris border-oca-verdigris" : "bg-oca-blue text-white border-oca-blue-tint hover:bg-oca-verdigris")}
-          >
-            {tokens ? <CheckCircle size={20} /> : <ExternalLink size={20} />}
-            {tokens ? "Drive Connected" : "Connect Drive"}
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <button 
+              onClick={handleConnectDrive}
+              className={cn("px-6 py-3.5 rounded-2xl font-black uppercase tracking-widest text-xs flex items-center gap-2.5 transition-all shadow-md active:scale-95 border-2 cursor-pointer", 
+                tokens ? "bg-white text-oca-verdigris border-oca-verdigris" : "bg-oca-blue text-white border-oca-blue-tint hover:bg-oca-verdigris")}
+            >
+              {tokens ? <CheckCircle size={18} /> : <ExternalLink size={18} />}
+              {tokens ? "Drive Connected" : "Connect Drive"}
+            </button>
+            <button
+              onClick={() => setIsAddFolderModalOpen(true)}
+              className="px-6 py-3.5 bg-oca-blue text-white rounded-2xl font-black uppercase tracking-widest text-xs flex items-center gap-2 hover:bg-oca-verdigris transition-all shadow-lg active:scale-95 border-2 border-oca-blue-tint cursor-pointer"
+            >
+              <FolderPlus size={18} />
+              Add Folder
+            </button>
+          </div>
         </header>
 
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-          {/* Add Folder Form */}
-          <div className="lg:col-span-1">
-            <div className="bg-white rounded-[2rem] shadow-sm border-2 border-oca-blue p-8">
-              <div className="flex items-center gap-3 mb-6">
-                <div className="w-10 h-10 rounded-xl bg-oca-blue-tint flex items-center justify-center text-oca-blue border border-oca-blue">
-                  <FolderPlus size={20} />
-                </div>
-                <div>
-                  <h2 className="text-xl font-black uppercase tracking-tight">Add Folder</h2>
-                  <p className="text-[10px] text-gray-400 font-bold uppercase tracking-widest">Knowledge Base</p>
-                </div>
-              </div>
-              <div className="space-y-6">
-                <div>
-                  <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2 ml-1">Folder Name</label>
-                  <input 
-                    type="text" 
-                    value={newFolderName}
-                    onChange={(e) => setNewFolderName(e.target.value)}
-                    placeholder="e.g. Policies & Guidance"
-                    className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-100 rounded-xl focus:ring-2 focus:ring-oca-blue focus:border-oca-blue outline-none transition-all font-medium"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2 ml-1">GDrive Folder ID</label>
-                  <input 
-                    type="text" 
-                    value={newFolderId}
-                    onChange={(e) => setNewFolderId(e.target.value)}
-                    placeholder="1abc123..."
-                    className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-100 rounded-xl focus:ring-2 focus:ring-oca-blue focus:border-oca-blue outline-none transition-all font-mono text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2 ml-1">Unit Context (Optional)</label>
-                  <input 
-                    type="text" 
-                    value={newFolderUnit}
-                    onChange={(e) => setNewFolderUnit(e.target.value)}
-                    placeholder="e.g. GD101"
-                    className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-100 rounded-xl focus:ring-2 focus:ring-oca-blue focus:border-oca-blue outline-none transition-all font-bold"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2 ml-1">Persona Scope (Optional)</label>
-                  <select 
-                    value={newFolderPersona}
-                    onChange={(e) => setNewFolderPersona(e.target.value)}
-                    className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-100 rounded-xl focus:ring-2 focus:ring-oca-blue focus:border-oca-blue outline-none transition-all font-bold"
-                  >
-                    <option value="">Global / No Persona</option>
-                    {personas.map(p => (
-                      <option key={p.id} value={p.persona_id}>{p.display_name}</option>
-                    ))}
-                  </select>
-                </div>
-                <label className="flex items-start gap-3 p-4 rounded-xl border-2 border-gray-100 bg-gray-50 cursor-pointer hover:border-oca-blue/40 transition-colors">
-                  <input
-                    type="checkbox"
-                    checked={newFolderStaffOnly}
-                    onChange={(e) => setNewFolderStaffOnly(e.target.checked)}
-                    className="mt-1 h-4 w-4 rounded border-gray-300 text-oca-blue focus:ring-oca-blue"
-                  />
-                  <span>
-                    <span className="flex items-center gap-2 text-sm font-black uppercase tracking-wide text-oca-blue">
-                      <Shield size={14} /> Staff only
-                    </span>
-                    <span className="block text-xs text-gray-500 mt-1 font-medium">
-                      Indexed content is available only in the staff desktop assistant — never in student Lumen chat.
-                    </span>
-                  </span>
-                </label>
-                <button 
-                  onClick={handleAddFolder}
-                  disabled={isLoading || !newFolderId || !newFolderName}
-                  className="w-full py-4 bg-oca-blue text-white rounded-2xl font-black uppercase tracking-widest hover:bg-oca-verdigris disabled:opacity-50 transition-all mt-4 shadow-lg active:scale-95 border-2 border-oca-blue-tint"
+        {/* Knowledge Base Full-Width Filter Bar & Table */}
+        <div className="space-y-4">
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-2 bg-gray-50 border border-gray-200 rounded-xl px-3 py-2">
+                <Filter size={14} className="text-oca-blue shrink-0" />
+                <span className="text-[10px] font-black uppercase tracking-widest text-gray-400">Type:</span>
+                <select
+                  value={folderTypeFilter}
+                  onChange={(e) => {
+                    setFolderTypeFilter(e.target.value as any);
+                    setFolderPage(1);
+                  }}
+                  className="bg-transparent text-xs font-bold text-oca-blue outline-none cursor-pointer pr-2"
                 >
-                  Add to Index List
-                </button>
+                  <option value="all">All Folders ({folders.length})</option>
+                  <option value="is_persona">Persona: Assigned (Is a Persona)</option>
+                  <option value="not_persona">Persona: None (Not a Persona)</option>
+                  <option value="staff_only">Staff Only</option>
+                  <option value="units">Units (Non-Global Only)</option>
+                </select>
               </div>
-            </div>
-          </div>
 
-          {/* Folder List */}
-          <div className="lg:col-span-2 overflow-x-auto">
-            <div className="flex justify-end mb-3">
+              <div className="relative min-w-[220px] flex-1 sm:flex-initial">
+                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                <input
+                  type="text"
+                  value={folderSearchQuery}
+                  onChange={(e) => {
+                    setFolderSearchQuery(e.target.value);
+                    setFolderPage(1);
+                  }}
+                  placeholder="Search folder, unit, persona..."
+                  className="w-full pl-9 pr-8 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-medium text-gray-700 focus:ring-2 focus:ring-oca-blue focus:border-oca-blue outline-none"
+                />
+                {folderSearchQuery && (
+                  <button
+                    onClick={() => {
+                      setFolderSearchQuery("");
+                      setFolderPage(1);
+                    }}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                    title="Clear search"
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+
+              {(folderTypeFilter !== "all" || folderSearchQuery) && (
+                <span className="text-xs font-bold text-oca-verdigris bg-oca-verdigris-tint px-3 py-1.5 rounded-full">
+                  {filteredFolders.length} matching
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
               <button
                 onClick={handleBackfillAudience}
                 disabled={isBackfillingAudience || isLoading}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-bold uppercase tracking-widest text-oca-blue border-2 border-oca-blue rounded-xl hover:bg-oca-blue-tint disabled:opacity-50 transition-colors"
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-bold uppercase tracking-widest text-oca-blue border-2 border-oca-blue rounded-xl hover:bg-oca-blue-tint disabled:opacity-50 transition-colors cursor-pointer"
                 title="Set audience=all on folders/chunks missing the field (required before staff isolation filters)"
               >
                 {isBackfillingAudience ? <Loader2 size={14} className="animate-spin" /> : <Database size={14} />}
                 Backfill audience=all
               </button>
             </div>
-            <div className="bg-white rounded-2xl shadow-sm border border-gray-200 min-w-[700px]">
+          </div>
+
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden">
+            <div className="overflow-x-auto">
               <table className="w-full text-left">
                 <thead className="bg-gray-50 border-b border-gray-200">
                   <tr>
@@ -1647,14 +1947,16 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
-                  {folders.length === 0 && (
+                  {paginatedFolders.length === 0 && (
                     <tr>
                       <td colSpan={7} className="px-6 py-12 text-center text-gray-500">
-                        No folders added yet. Add your first GDrive folder to start indexing.
+                        {folders.length === 0
+                          ? "No folders added yet. Click 'Add Folder' to start indexing."
+                          : "No folders match the selected Type filter or search query."}
                       </td>
                     </tr>
                   )}
-                  {folders.map((folder) => (
+                  {paginatedFolders.map((folder) => (
                     <tr key={folder.id} className="hover:bg-gray-50 transition-colors">
                       <td className="px-6 py-4">
                         <div className="font-medium text-gray-900 flex items-center gap-2">
@@ -1665,7 +1967,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                             </span>
                           )}
                         </div>
-                        <div className="text-xs text-gray-400 font-mono truncate max-w-[150px]" title={folder.folderId}>{folder.folderId}</div>
+                        <div className="text-xs text-gray-400 font-mono truncate max-w-[240px]" title={folder.folderId}>{folder.folderId}</div>
                       </td>
                       <td className="px-6 py-4">
                         <span className="text-sm text-gray-600">{folder.unit || "Global"}</span>
@@ -1728,7 +2030,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                           <button 
                             onClick={() => handleViewChunks(folder.unit || null, (folder as any).persona || null, folder.folderId)}
                             title="View Chunks"
-                            className="p-2 text-oca-blue hover:bg-oca-blue-tint rounded-lg transition-colors border border-transparent hover:border-oca-blue"
+                            className="p-2 text-oca-blue hover:bg-oca-blue-tint rounded-lg transition-colors border border-transparent hover:border-oca-blue cursor-pointer"
                           >
                             <Eye size={18} />
                           </button>
@@ -1736,7 +2038,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                             onClick={() => handleIndexFolder(folder)}
                             disabled={isLoading || !tokens}
                             title={folder.status === "indexing" ? "Folder is currently marked as indexing. Click to re-run indexing now." : "Index Folder"}
-                            className="p-2 text-oca-blue hover:bg-oca-blue-tint rounded-lg transition-colors disabled:opacity-30 border border-transparent hover:border-oca-blue"
+                            className="p-2 text-oca-blue hover:bg-oca-blue-tint rounded-lg transition-colors disabled:opacity-30 border border-transparent hover:border-oca-blue cursor-pointer"
                           >
                             {isLoading && folder.status === "indexing" ? <Loader2 size={18} className="animate-spin" /> : <RefreshCw size={18} />}
                           </button>
@@ -1746,7 +2048,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                               onClick={() => handleResetFolderStatus(folder)}
                               disabled={isLoading}
                               title="Clear stuck indexing status and mark completed"
-                              className="p-2 text-amber-600 hover:bg-amber-50 rounded-lg transition-colors text-xs font-bold border border-transparent hover:border-amber-200"
+                              className="p-2 text-amber-600 hover:bg-amber-50 rounded-lg transition-colors text-xs font-bold border border-transparent hover:border-amber-200 cursor-pointer"
                             >
                               <Check size={18} />
                             </button>
@@ -1756,13 +2058,13 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                             <div className="flex items-center gap-2">
                               <button 
                                 onClick={() => handleDeleteFolder(folder)}
-                                className="px-2 py-1 bg-red-600 text-white text-[10px] font-bold rounded hover:bg-red-700 transition-colors"
+                                className="px-2 py-1 bg-red-600 text-white text-[10px] font-bold rounded hover:bg-red-700 transition-colors cursor-pointer"
                               >
                                 Confirm
                               </button>
                               <button 
                                 onClick={() => setConfirmDeleteId(null)}
-                                className="px-2 py-1 bg-gray-200 text-gray-600 text-[10px] font-bold rounded hover:bg-gray-300 transition-colors"
+                                className="px-2 py-1 bg-gray-200 text-gray-600 text-[10px] font-bold rounded hover:bg-gray-300 transition-colors cursor-pointer"
                               >
                                 Cancel
                               </button>
@@ -1772,7 +2074,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                               onClick={() => setConfirmDeleteId(folder.id)}
                               disabled={isLoading}
                               title="Delete Folder"
-                              className="p-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-30"
+                              className="p-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-30 cursor-pointer"
                             >
                               <Trash2 size={18} />
                             </button>
@@ -1784,41 +2086,815 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                 </tbody>
               </table>
             </div>
+            <TablePagination
+              currentPage={safeFolderPage}
+              totalItems={filteredFolders.length}
+              pageSize={ITEMS_PER_PAGE}
+              onPageChange={setFolderPage}
+              itemLabel="folders"
+            />
           </div>
         </div>
 
         {/* Persona Management Section */}
         <div className="mt-20">
-          <div className="flex items-center gap-4 mb-8">
-            <div className="w-12 h-12 rounded-2xl bg-oca-blue text-white flex items-center justify-center shadow-lg border-2 border-oca-blue-tint">
-              <Bot size={24} />
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+            <div className="flex items-center gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-oca-blue text-white flex items-center justify-center shadow-lg border-2 border-oca-blue-tint">
+                <Bot size={24} />
+              </div>
+              <div>
+                <h2 className="text-2xl font-black uppercase tracking-tight">AI Personas</h2>
+                <p className="text-sm text-gray-500 font-medium">Define specific characters, tones, or industry roles for Lumen and choose whether they appear in the Chat UI menu.</p>
+              </div>
             </div>
-            <div>
-              <h2 className="text-2xl font-black uppercase tracking-tight">AI Personas</h2>
-              <p className="text-sm text-gray-500 font-medium">Define specific characters, tones, or industry roles for Lumen.</p>
-            </div>
+            <button
+              onClick={() => {
+                handleCancelEditPersona();
+                setIsPersonaModalOpen(true);
+              }}
+              className="px-5 py-3 bg-oca-blue text-white rounded-2xl font-black uppercase tracking-widest text-xs flex items-center gap-2 hover:bg-oca-verdigris transition-all shadow-md active:scale-95 border-2 border-oca-blue-tint cursor-pointer self-start sm:self-auto"
+            >
+              <Plus size={16} />
+              Create Persona
+            </button>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 text-oca-blue">
-            {/* Add Persona Form */}
-            <div className="lg:col-span-1 space-y-6" id="persona-form-container">
-              <div className="bg-white rounded-[2rem] shadow-sm border-2 border-oca-blue p-8">
-                <h3 className="text-lg font-black uppercase tracking-tight mb-6 flex items-center gap-2">
-                  {editingPersona ? (
-                    <Palette size={20} className="text-oca-verdigris" />
-                  ) : (
-                    <Plus size={20} className="text-oca-verdigris" />
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden text-oca-blue">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left">
+                <thead className="bg-gray-50 border-b border-gray-200">
+                  <tr>
+                    <th className="px-6 py-4 text-sm font-semibold text-gray-700">Display Name</th>
+                    <th className="px-6 py-4 text-sm font-semibold text-gray-700">ID</th>
+                    <th className="px-6 py-4 text-sm font-semibold text-gray-700">Chat UI Visibility</th>
+                    <th className="px-6 py-4 text-sm font-semibold text-gray-700 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {paginatedPersonas.length === 0 && (
+                    <tr>
+                      <td colSpan={4} className="px-6 py-12 text-center text-gray-500">
+                        No personas created yet. Click &ldquo;Create Persona&rdquo; to add one.
+                      </td>
+                    </tr>
                   )}
-                  {editingPersona ? "Edit Persona" : "Create Persona"}
-                </h3>
-                <div className="space-y-6">
+                  {paginatedPersonas.map((persona) => {
+                    const isVisibleInChat = persona.visibleInChat !== false;
+                    return (
+                      <tr key={persona.id} className="hover:bg-gray-50 transition-colors">
+                        <td className="px-6 py-4">
+                          <div className="font-bold text-oca-blue">{persona.display_name}</div>
+                          {persona.greeting_message && (
+                            <div className="text-xs text-gray-400 truncate max-w-md mt-0.5">{persona.greeting_message}</div>
+                          )}
+                        </td>
+                        <td className="px-6 py-4 font-mono text-xs text-gray-500">
+                          {persona.persona_id}
+                        </td>
+                        <td className="px-6 py-4">
+                          <div className="flex items-center gap-3">
+                            <button
+                              onClick={() => handleTogglePersonaVisibility(persona)}
+                              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden ${
+                                isVisibleInChat ? "bg-oca-verdigris" : "bg-gray-300"
+                              }`}
+                              title={isVisibleInChat ? "Visible in Chat UI dropdown — click to make Activity-only" : "Hidden from Chat UI (Activity-only) — click to show in Chat UI"}
+                            >
+                              <span
+                                aria-hidden="true"
+                                className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${
+                                  isVisibleInChat ? "translate-x-5" : "translate-x-0"
+                                }`}
+                              />
+                            </button>
+                            <span
+                              className={cn(
+                                "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border",
+                                isVisibleInChat
+                                  ? "bg-oca-verdigris-tint text-oca-verdigris border-oca-verdigris/30"
+                                  : "bg-slate-100 text-slate-600 border-slate-200"
+                              )}
+                            >
+                              {isVisibleInChat ? <Eye size={11} /> : <EyeOff size={11} />}
+                              {isVisibleInChat ? "Chat Menu" : "Activity Only"}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="px-6 py-4 text-right">
+                          <div className="flex justify-end gap-2">
+                            <button 
+                              onClick={() => handleCopyPersona(persona)}
+                              className="p-2 text-oca-verdigris hover:bg-oca-verdigris-tint rounded-lg transition-colors border border-transparent hover:border-oca-verdigris/30 cursor-pointer"
+                              title="Copy Persona"
+                            >
+                              <Copy size={18} />
+                            </button>
+                            <button 
+                              onClick={() => handleStartEditPersona(persona)}
+                              className="p-2 text-oca-blue hover:bg-oca-blue-tint rounded-lg transition-colors border border-transparent hover:border-oca-blue cursor-pointer"
+                              title="Edit Persona"
+                            >
+                              <Palette size={18} />
+                            </button>
+                            
+                            {confirmDeleteId === persona.id ? (
+                              <div className="flex items-center gap-2">
+                                <button 
+                                  onClick={() => handleDeletePersona(persona.id)}
+                                  className="px-2 py-1 bg-red-600 text-white text-[10px] font-bold rounded cursor-pointer"
+                                >
+                                  Confirm
+                                </button>
+                                <button 
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="px-2 py-1 bg-gray-200 text-gray-600 text-[10px] font-bold rounded cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button 
+                                onClick={() => setConfirmDeleteId(persona.id)}
+                                className="p-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors border border-transparent hover:border-red-200 cursor-pointer"
+                                title="Delete Persona"
+                              >
+                                <Trash2 size={18} />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <TablePagination
+              currentPage={safePersonaPage}
+              totalItems={personas.length}
+              pageSize={ITEMS_PER_PAGE}
+              onPageChange={setPersonaPage}
+              itemLabel="personas"
+            />
+          </div>
+        </div>
+
+        {/* Interactive AI Activities Section */}
+        <div className="mt-20">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+            <div className="flex items-center gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-oca-verdigris text-white flex items-center justify-center shadow-lg border-2 border-oca-blue-tint">
+                <ClipboardList size={24} />
+              </div>
+              <div>
+                <h2 className="text-2xl font-black uppercase tracking-tight">Interactive AI Activities</h2>
+                <p className="text-sm text-gray-500 font-medium">Create embeddable contextual task sheets or chat interfaces with persona support.</p>
+              </div>
+            </div>
+            <button
+              onClick={() => {
+                cancelEditActivity();
+                setIsActivityModalOpen(true);
+              }}
+              className="px-5 py-3 bg-oca-blue text-white rounded-2xl font-black uppercase tracking-widest text-xs flex items-center gap-2 hover:bg-oca-verdigris transition-all shadow-md active:scale-95 border-2 border-oca-blue-tint cursor-pointer self-start sm:self-auto"
+            >
+              <Plus size={16} />
+              Create Activity
+            </button>
+          </div>
+
+          <div className="bg-white rounded-[2rem] shadow-sm border-2 border-gray-100 overflow-hidden text-oca-blue">
+            <div className="px-8 py-5 border-b border-gray-100 flex items-center justify-between">
+              <h3 className="text-lg font-black uppercase tracking-tight">Existing Activities</h3>
+              <span className="text-xs font-bold bg-indigo-50 text-indigo-600 px-3 py-1 rounded-full">
+                {activities.length} Total
+              </span>
+            </div>
+
+            <div className="overflow-x-auto font-sans">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-gray-50 border-b border-gray-100">
+                    <th className="px-6 py-4 text-[10px] font-black uppercase tracking-widest text-gray-400">Activity Details</th>
+                    <th className="px-6 py-4 text-[10px] font-black uppercase tracking-widest text-gray-400">Associated Personas</th>
+                    <th className="px-6 py-4 text-[10px] font-black uppercase tracking-widest text-gray-400">Status & Override</th>
+                    <th className="px-6 py-4 text-[10px] font-black uppercase tracking-widest text-gray-400">Embed Codes</th>
+                    <th className="px-6 py-4 text-right text-[10px] font-black uppercase tracking-widest text-gray-400">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {paginatedActivities.map(activity => {
+                    const hasOverride = !!activity.systemPrompt?.trim();
+                    return (
+                      <React.Fragment key={activity.id}>
+                        <tr className="hover:bg-gray-50/55 transition-colors">
+                          <td className="px-6 py-5">
+                            <div className="font-bold text-gray-800 text-sm">{activity.name}</div>
+                            {activity.description && (
+                              <div className="text-xs text-gray-400 mt-1 max-w-md truncate">{activity.description}</div>
+                            )}
+                            <div className="text-[10px] text-gray-400 mt-1 font-mono">{activity.id}</div>
+                          </td>
+                          <td className="px-6 py-5">
+                            <div className="flex flex-wrap gap-1">
+                              {activity.personaIds?.map(pId => {
+                                const matchPersona = personas.find(p => p.id === pId);
+                                return (
+                                  <span key={pId} className="px-2 py-0.5 bg-gray-100 text-gray-600 rounded-full text-[10px] font-medium border border-gray-200">
+                                    {matchPersona ? matchPersona.display_name : `Id: ${pId}`}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          </td>
+                          <td className="px-6 py-5">
+                            <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold border ${
+                              hasOverride 
+                                ? "bg-green-50 text-green-700 border-green-200" 
+                                : "bg-gray-50 text-gray-500 border-gray-200"
+                            }`}>
+                              {hasOverride ? "System Override Active" : "No Custom Override"}
+                            </span>
+                            <div className="mt-1.5 text-[9px] text-gray-400 font-bold">
+                              {activity.ltiEnabled !== false ? "LTI 1.3 Active" : "Internal"}
+                            </div>
+                          </td>
+                          <td className="px-6 py-5">
+                            <button
+                              onClick={() => setActiveEmbedCodesId(activeEmbedCodesId === activity.id ? null : activity.id)}
+                              className="px-3 py-1.5 bg-indigo-50 hover:bg-slate-100 text-indigo-600 rounded-lg text-xs font-bold transition-all border border-indigo-200 flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Code size={14} />
+                              Embed Info
+                            </button>
+                          </td>
+                          <td className="px-6 py-5 text-right">
+                            <div className="flex items-center justify-end gap-2">
+                              <button 
+                                onClick={() => startCopyActivity(activity)}
+                                className="p-2 text-oca-verdigris hover:bg-oca-verdigris-tint rounded-lg transition-all border border-transparent hover:border-oca-verdigris/30 cursor-pointer"
+                                title="Copy Activity"
+                              >
+                                <Copy size={18} />
+                              </button>
+                              <button 
+                                onClick={() => startEditActivity(activity)}
+                                className="p-2 text-gray-500 hover:bg-gray-50 hover:text-oca-blue rounded-lg transition-all border border-transparent hover:border-gray-100 cursor-pointer"
+                                title="Edit Activity"
+                              >
+                                <Bot size={18} />
+                              </button>
+
+                              {confirmDeleteActivityId === activity.id ? (
+                                <div className="flex items-center gap-1 bg-red-50 p-1 rounded-lg border border-red-100">
+                                  <button 
+                                    onClick={() => handleDeleteActivity(activity.id)}
+                                    className="px-2 py-1 bg-red-600 text-white text-[10px] font-bold rounded hover:bg-red-700 whitespace-nowrap cursor-pointer"
+                                  >
+                                    Confirm
+                                  </button>
+                                  <button 
+                                    onClick={() => setConfirmDeleteActivityId(null)}
+                                    className="px-2 py-1 bg-gray-200 text-gray-600 text-[10px] font-bold rounded cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button 
+                                  onClick={() => setConfirmDeleteActivityId(activity.id)}
+                                  className="p-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors border border-transparent hover:border-red-200 cursor-pointer"
+                                  title="Delete Activity"
+                                >
+                                  <Trash2 size={18} />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                        
+                        {activeEmbedCodesId === activity.id && (
+                          <tr>
+                            <td colSpan={5} className="bg-gray-50/70 px-8 py-6 border-b border-gray-100">
+                              <div className="space-y-4">
+                                <div className="flex items-center justify-between pb-2 border-b border-gray-200">
+                                  <h4 className="text-xs font-black uppercase tracking-wider text-indigo-900">Activity Embedding Codes</h4>
+                                  <button
+                                    onClick={() => setActiveEmbedCodesId(null)}
+                                    className="text-gray-400 hover:text-gray-600 cursor-pointer"
+                                  >
+                                    <X size={16} />
+                                  </button>
+                                </div>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-left">
+                                  <div className="space-y-1">
+                                    <span className="block text-[9px] font-black uppercase tracking-widest text-gray-400">Web Component Embed Code (iframe)</span>
+                                    <p className="text-[10px] text-gray-550 mb-1 leading-normal">Copy this code to place the full-width interactive activity on any HTML page or VLE.</p>
+                                    <div className="relative">
+                                      <textarea 
+                                        readOnly 
+                                        value={`<iframe src="${window.location.origin}/activity/${activity.id}" width="100%" height="600" style="border:1px solid #e2e8f0; border-radius:16px;" allow="microphone; camera"></iframe>`}
+                                        className="w-full bg-gray-900 text-gray-300 p-3 rounded-lg text-[10px] font-mono select-all h-20 outline-none leading-relaxed"
+                                      />
+                                      <button
+                                        onClick={() => {
+                                          navigator.clipboard.writeText(`<iframe src="${window.location.origin}/activity/${activity.id}" width="100%" height="600" style="border:1px solid #e2e8f0; border-radius:16px;" allow="microphone; camera"></iframe>`);
+                                          showNotification("Iframe embed code copied!", "success");
+                                        }}
+                                        className="absolute bottom-2 right-2 p-1.5 bg-gray-800 text-gray-400 hover:bg-gray-700 hover:text-white rounded transition-all cursor-pointer"
+                                        title="Copy Code"
+                                      >
+                                        <Copy size={12} />
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  <div className="space-y-1">
+                                    <span className="block text-[9px] font-black uppercase tracking-widest text-gray-400">LTI 1.3 / Moodle Registration URLs</span>
+                                    <p className="text-[10px] text-gray-550 mb-1 leading-normal">Use these endpoint URLs to configure this activity inside your Moodle External Tool settings.</p>
+                                    
+                                    <div className="space-y-2">
+                                      <div>
+                                        <div className="flex justify-between items-center text-[9px] text-gray-500 font-bold">
+                                          <span>Tool / Launch URL</span>
+                                          <button
+                                            onClick={() => {
+                                              navigator.clipboard.writeText(`${window.location.origin}/lti/launch?activity=${activity.id}`);
+                                              showNotification("Launch URL copied!", "success");
+                                            }}
+                                            className="text-indigo-600 hover:underline cursor-pointer"
+                                          >
+                                            Copy
+                                          </button>
+                                        </div>
+                                        <div className="p-2 bg-white border border-gray-200 rounded font-mono text-[9px] text-gray-600 select-all">
+                                          {window.location.origin}/lti/launch?activity={activity.id}
+                                        </div>
+                                      </div>
+                                      
+                                      <div>
+                                        <div className="flex justify-between items-center text-[9px] text-gray-500 font-bold">
+                                          <span>Initiate Login URL</span>
+                                          <button
+                                            onClick={() => {
+                                              navigator.clipboard.writeText(`${window.location.origin}/lti/login`);
+                                              showNotification("Login URL copied!", "success");
+                                            }}
+                                            className="text-indigo-600 hover:underline cursor-pointer"
+                                          >
+                                            Copy
+                                          </button>
+                                        </div>
+                                        <div className="p-2 bg-white border border-gray-200 rounded font-mono text-[9px] text-gray-600 select-all">
+                                          {window.location.origin}/lti/login
+                                        </div>
+                                      </div>
+
+                                      <div>
+                                        <div className="flex justify-between items-center text-[9px] text-gray-500 font-bold">
+                                          <span>Redirection URI(s)</span>
+                                          <button
+                                            onClick={() => {
+                                              navigator.clipboard.writeText(`${window.location.origin}/lti/launch`);
+                                              showNotification("Redirection URI copied!", "success");
+                                            }}
+                                            className="text-indigo-600 hover:underline cursor-pointer"
+                                          >
+                                            Copy
+                                          </button>
+                                        </div>
+                                        <div className="p-2 bg-white border border-gray-200 rounded font-mono text-[9px] text-gray-600 select-all">
+                                          {window.location.origin}/lti/launch
+                                        </div>
+                                      </div>
+
+                                      <div>
+                                        <div className="flex justify-between items-center text-[9px] text-gray-500 font-bold">
+                                          <span>Public Keyset URL</span>
+                                          <button
+                                            onClick={() => {
+                                              navigator.clipboard.writeText(`${window.location.origin}/lti/keyset`);
+                                              showNotification("Keyset URL copied!", "success");
+                                            }}
+                                            className="text-indigo-600 hover:underline cursor-pointer"
+                                          >
+                                            Copy
+                                          </button>
+                                        </div>
+                                        <div className="p-2 bg-white border border-gray-200 rounded font-mono text-[9px] text-gray-600 select-all">
+                                          {window.location.origin}/lti/keyset
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                  {activities.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="px-6 py-12 text-center text-xs text-gray-400">
+                        No activities configured. Click &ldquo;Create Activity&rdquo; to add one.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <TablePagination
+              currentPage={safeActivityPage}
+              totalItems={activities.length}
+              pageSize={ITEMS_PER_PAGE}
+              onPageChange={setActivityPage}
+              itemLabel="activities"
+            />
+          </div>
+        </div>
+
+        {/* Moodle Cataloguing Section */}
+        <div className="mt-20">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+            <div className="flex items-center gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-oca-blue text-white flex items-center justify-center shadow-lg border-2 border-oca-blue-tint">
+                <GraduationCap size={24} />
+              </div>
+              <div>
+                <h2 className="text-2xl font-black uppercase tracking-tight">Moodle Course Cataloguing</h2>
+                <p className="text-sm text-gray-500 font-medium">Catalogue OCA Learn course units for unit-specific AI knowledge.</p>
+              </div>
+            </div>
+            <button
+              onClick={() => setIsMoodleModalOpen(true)}
+              className="px-5 py-3 bg-oca-blue text-white rounded-2xl font-black uppercase tracking-widest text-xs flex items-center gap-2 hover:bg-oca-verdigris transition-all shadow-md active:scale-95 border-2 border-oca-blue-tint cursor-pointer self-start sm:self-auto"
+            >
+              <Plus size={16} />
+              Catalogue Unit
+            </button>
+          </div>
+
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden text-oca-blue">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left">
+                <thead className="bg-gray-50 border-b border-gray-200">
+                  <tr>
+                    <th className="px-6 py-4 text-sm font-semibold text-gray-700">Unit Code</th>
+                    <th className="px-6 py-4 text-sm font-semibold text-gray-700">Course Name</th>
+                    <th className="px-6 py-4 text-sm font-semibold text-gray-700">Status</th>
+                    <th className="px-6 py-4 text-sm font-semibold text-gray-700 min-w-[140px] text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {paginatedMoodleUnits.length === 0 && (
+                    <tr>
+                      <td colSpan={4} className="px-6 py-12 text-center text-gray-500">
+                        No Moodle units catalogued yet. Click &ldquo;Catalogue Unit&rdquo; to index a unit.
+                      </td>
+                    </tr>
+                  )}
+                  {paginatedMoodleUnits.map((unit) => (
+                    <tr key={unit.id} className="hover:bg-gray-50 transition-colors">
+                      <td className="px-6 py-4">
+                        <div className="font-black text-oca-verdigris uppercase tracking-tight">{unit.unitCode}</div>
+                        <div className="text-[10px] text-gray-400 font-mono italic">ID: {unit.courseId}</div>
+                      </td>
+                      <td className="px-6 py-4">
+                        <div className="text-sm text-gray-700 line-clamp-1">{unit.fullname}</div>
+                      </td>
+                      <td className="px-6 py-4">
+                        <div className="flex items-center gap-2">
+                          <StatusBadge status={unit.status} />
+                          {unit.cataloguedAt && (
+                            <span className="text-[10px] text-gray-400">
+                              {new Date(unit.cataloguedAt.seconds * 1000).toLocaleDateString()}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-2">
+                          <button 
+                            onClick={() => setSelectedAuditUnit(unit)}
+                            title="Indexing Audit Report"
+                            className="p-2 text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors border border-transparent hover:border-indigo-200 cursor-pointer"
+                          >
+                            <ClipboardList size={18} />
+                          </button>
+                          <button 
+                            onClick={() => handleViewChunks(unit.unitCode)}
+                            title="View Chunks"
+                            className="p-2 text-oca-blue hover:bg-oca-blue-tint rounded-lg transition-colors border border-transparent hover:border-oca-blue cursor-pointer"
+                          >
+                            <Eye size={18} />
+                          </button>
+                          {confirmDeleteId === unit.id ? (
+                          <div className="flex items-center gap-2">
+                            <button 
+                              onClick={() => handleDeleteMoodleUnit(unit)}
+                              className="px-3 py-1 bg-red-600 text-white text-xs font-bold rounded-lg hover:bg-red-700 transition-colors cursor-pointer"
+                            >
+                              Confirm
+                            </button>
+                            <button 
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="px-3 py-1 bg-gray-200 text-gray-600 text-xs font-bold rounded-lg hover:bg-gray-300 transition-colors cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button 
+                            onClick={() => setConfirmDeleteId(unit.id)}
+                            disabled={isLoading}
+                            className="p-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-30 cursor-pointer"
+                          >
+                            <Trash2 size={18} />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <TablePagination
+              currentPage={safeMoodlePage}
+              totalItems={moodleUnits.length}
+              pageSize={ITEMS_PER_PAGE}
+              onPageChange={setMoodlePage}
+              itemLabel="units"
+            />
+          </div>
+        </div>
+
+        {/* Feedback Themes Section */}
+        <div className="mt-16">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-indigo-50 flex items-center justify-center text-indigo-600">
+                <Palette size={20} />
+              </div>
+              <div>
+                <h2 className="text-xl font-bold">Creative Feedback Themes</h2>
+                <p className="text-sm text-gray-500">Configure custom prompts for different artistic disciplines.</p>
+              </div>
+            </div>
+            <button
+              onClick={() => {
+                handleCancelEditTheme();
+                setIsThemeModalOpen(true);
+              }}
+              className="px-5 py-3 bg-indigo-600 text-white rounded-2xl font-black uppercase tracking-widest text-xs flex items-center gap-2 hover:bg-indigo-700 transition-all shadow-md active:scale-95 cursor-pointer self-start sm:self-auto"
+            >
+              <Plus size={16} />
+              Add Theme
+            </button>
+          </div>
+
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden">
+            <div className="px-6 py-4 border-b border-gray-100 flex items-center justify-between">
+              <h3 className="font-bold">Existing Themes</h3>
+              <span className="text-xs font-bold text-gray-400">{themes.length} Total</span>
+            </div>
+            <div className="divide-y divide-gray-100">
+              {paginatedThemes.length === 0 && (
+                <div className="p-12 text-center text-gray-500">
+                  No themes configured yet. Click &ldquo;Add Theme&rdquo; to create one.
+                </div>
+              )}
+              {paginatedThemes.map((theme) => {
+                const isEditingThis = editingTheme?.id === theme.id;
+                return (
+                  <div 
+                    key={theme.id} 
+                    className={cn(
+                      "p-6 transition-colors group relative border-l-4",
+                      isEditingThis 
+                        ? "bg-indigo-50/50 border-l-indigo-600" 
+                        : "hover:bg-gray-50 border-l-transparent"
+                    )}
+                  >
+                    <div className="flex justify-between items-start mb-2">
+                      <div className="flex items-center gap-2">
+                        <h4 className="font-bold text-indigo-600">{theme.name}</h4>
+                        {isEditingThis && (
+                          <span className="text-[10px] bg-indigo-100 text-indigo-700 font-semibold px-2 py-0.5 rounded-full">
+                            Editing
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <button 
+                          onClick={() => handleStartEditTheme(theme)}
+                          disabled={isLoading}
+                          className="p-1.5 text-indigo-600 hover:bg-indigo-100/60 rounded-lg transition-all cursor-pointer"
+                          title="Edit Prompt"
+                        >
+                          <Pencil size={16} />
+                        </button>
+                        {confirmDeleteId === theme.id ? (
+                          <div className="flex items-center gap-1 ml-1">
+                            <button 
+                              onClick={() => handleDeleteTheme(theme.id)}
+                              className="px-2 py-1 bg-red-600 text-white text-[10px] font-bold rounded hover:bg-red-700 transition-colors cursor-pointer"
+                            >
+                              Confirm
+                            </button>
+                            <button 
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="px-2 py-1 bg-gray-200 text-gray-600 text-[10px] font-bold rounded hover:bg-gray-300 transition-colors cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button 
+                            onClick={() => setConfirmDeleteId(theme.id)}
+                            disabled={isLoading}
+                            className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg transition-all disabled:opacity-30 cursor-pointer"
+                            title="Delete Theme"
+                          >
+                            <Trash2 size={16} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-xs text-gray-600 line-clamp-3 leading-relaxed italic whitespace-pre-wrap">
+                      &ldquo;{theme.prompt}&rdquo;
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+            <TablePagination
+              currentPage={safeThemePage}
+              totalItems={themes.length}
+              pageSize={ITEMS_PER_PAGE}
+              onPageChange={setThemePage}
+              itemLabel="themes"
+            />
+          </div>
+        </div>
+
+        {/* Add Folder Popover Modal */}
+        <AnimatePresence>
+          {isAddFolderModalOpen && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm"
+              onClick={() => setIsAddFolderModalOpen(false)}
+            >
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95, y: 12 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.95, y: 12 }}
+                onClick={(e) => e.stopPropagation()}
+                className="bg-white rounded-[2rem] shadow-2xl border-2 border-oca-blue w-full max-w-lg max-h-[90vh] overflow-y-auto p-8"
+              >
+                <div className="flex items-center justify-between mb-6 pb-4 border-b border-gray-100">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-oca-blue-tint flex items-center justify-center text-oca-blue border border-oca-blue">
+                      <FolderPlus size={20} />
+                    </div>
+                    <div>
+                      <h2 className="text-xl font-black uppercase tracking-tight">Add Folder</h2>
+                      <p className="text-[10px] text-gray-400 font-bold uppercase tracking-widest">Knowledge Base</p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setIsAddFolderModalOpen(false)}
+                    className="p-2 hover:bg-gray-100 rounded-full transition-colors cursor-pointer"
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+
+                <div className="space-y-5">
+                  <div>
+                    <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2 ml-1">Folder Name</label>
+                    <input 
+                      type="text" 
+                      value={newFolderName}
+                      onChange={(e) => setNewFolderName(e.target.value)}
+                      placeholder="e.g. Policies & Guidance"
+                      className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-100 rounded-xl focus:ring-2 focus:ring-oca-blue focus:border-oca-blue outline-none transition-all font-medium"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2 ml-1">GDrive Folder ID</label>
+                    <input 
+                      type="text" 
+                      value={newFolderId}
+                      onChange={(e) => setNewFolderId(e.target.value)}
+                      placeholder="1abc123... or Google Drive folder URL"
+                      className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-100 rounded-xl focus:ring-2 focus:ring-oca-blue focus:border-oca-blue outline-none transition-all font-mono text-sm"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2 ml-1">Unit Context (Optional)</label>
+                      <input 
+                        type="text" 
+                        value={newFolderUnit}
+                        onChange={(e) => setNewFolderUnit(e.target.value)}
+                        placeholder="e.g. GD101"
+                        className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-100 rounded-xl focus:ring-2 focus:ring-oca-blue focus:border-oca-blue outline-none transition-all font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2 ml-1">Persona Scope (Optional)</label>
+                      <select 
+                        value={newFolderPersona}
+                        onChange={(e) => setNewFolderPersona(e.target.value)}
+                        className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-100 rounded-xl focus:ring-2 focus:ring-oca-blue focus:border-oca-blue outline-none transition-all font-bold"
+                      >
+                        <option value="">Global / No Persona</option>
+                        {personas.map(p => (
+                          <option key={p.id} value={p.persona_id}>{p.display_name}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  <label className="flex items-start gap-3 p-4 rounded-xl border-2 border-gray-100 bg-gray-50 cursor-pointer hover:border-oca-blue/40 transition-colors">
+                    <input
+                      type="checkbox"
+                      checked={newFolderStaffOnly}
+                      onChange={(e) => setNewFolderStaffOnly(e.target.checked)}
+                      className="mt-1 h-4 w-4 rounded border-gray-300 text-oca-blue focus:ring-oca-blue"
+                    />
+                    <span>
+                      <span className="flex items-center gap-2 text-sm font-black uppercase tracking-wide text-oca-blue">
+                        <Shield size={14} /> Staff only
+                      </span>
+                      <span className="block text-xs text-gray-500 mt-1 font-medium">
+                        Indexed content is available only in the staff desktop assistant — never in student Lumen chat.
+                      </span>
+                    </span>
+                  </label>
+                  <div className="flex gap-3 pt-2">
+                    <button
+                      onClick={() => setIsAddFolderModalOpen(false)}
+                      className="flex-1 py-4 bg-gray-100 text-gray-600 rounded-2xl font-black uppercase tracking-widest hover:bg-gray-200 transition-all cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button 
+                      onClick={handleAddFolder}
+                      disabled={isLoading || !newFolderId || !newFolderName}
+                      className="flex-[2] py-4 bg-oca-blue text-white rounded-2xl font-black uppercase tracking-widest hover:bg-oca-verdigris disabled:opacity-50 transition-all shadow-lg active:scale-95 border-2 border-oca-blue-tint cursor-pointer"
+                    >
+                      Add to Index List
+                    </button>
+                  </div>
+                </div>
+              </motion.div>
+            </div>
+          )}
+        </AnimatePresence>
+
+        {/* Create / Edit Persona Popover Modal */}
+        <AnimatePresence>
+          {isPersonaModalOpen && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm"
+              onClick={handleCancelEditPersona}
+            >
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95, y: 12 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.95, y: 12 }}
+                onClick={(e) => e.stopPropagation()}
+                className="bg-white rounded-[2rem] shadow-2xl border-2 border-oca-blue w-full max-w-lg max-h-[90vh] overflow-y-auto p-8 text-oca-blue"
+              >
+                <div className="flex items-center justify-between mb-6 pb-4 border-b border-gray-100">
+                  <h3 className="text-xl font-black uppercase tracking-tight flex items-center gap-2">
+                    {editingPersona ? (
+                      <Palette size={20} className="text-oca-verdigris" />
+                    ) : (
+                      <Plus size={20} className="text-oca-verdigris" />
+                    )}
+                    {editingPersona ? "Edit Persona" : "Create Persona"}
+                  </h3>
+                  <button
+                    onClick={handleCancelEditPersona}
+                    className="p-2 hover:bg-gray-100 rounded-full transition-colors cursor-pointer"
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+
+                <div className="space-y-5">
                   <div>
                     <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2 ml-1">Persona ID (URL Friendly)</label>
                     <input 
                       type="text" 
                       value={newPersonaId}
                       onChange={(e) => setNewPersonaId(e.target.value)}
-                      disabled={!!editingPersona} // Handle ID as immutable once created
+                      disabled={!!editingPersona}
                       placeholder="e.g. van_gogh"
                       className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-100 rounded-xl focus:ring-2 focus:ring-oca-blue focus:border-oca-blue outline-none transition-all font-mono disabled:opacity-50"
                     />
@@ -1855,124 +2931,77 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                       className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-100 rounded-xl focus:ring-2 focus:ring-oca-blue focus:border-oca-blue outline-none transition-all font-medium"
                     />
                   </div>
-                  <div className="flex gap-3">
-                    {editingPersona && (
-                      <button 
-                        onClick={handleCancelEditPersona}
-                        className="flex-1 py-4 bg-gray-100 text-gray-600 rounded-2xl font-black uppercase tracking-widest hover:bg-gray-200 transition-all border-2 border-transparent"
-                      >
-                        Cancel
-                      </button>
-                    )}
+                  <label className="flex items-center justify-between gap-4 p-4 rounded-xl border-2 border-gray-100 bg-gray-50 cursor-pointer hover:border-oca-blue/40 transition-colors">
+                    <div>
+                      <span className="flex items-center gap-2 text-xs font-black uppercase tracking-wide text-oca-blue">
+                        {newPersonaVisibleInChat ? <Eye size={14} className="text-oca-verdigris" /> : <EyeOff size={14} className="text-gray-400" />}
+                        Show in Chat UI Menu
+                      </span>
+                      <span className="block text-[11px] text-gray-500 mt-0.5 font-medium">
+                        When disabled, this persona can still be used inside Interactive Activities without appearing in the main Chatbot selector.
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={newPersonaVisibleInChat}
+                      onChange={(e) => setNewPersonaVisibleInChat(e.target.checked)}
+                      className="h-5 w-5 rounded border-gray-300 accent-oca-verdigris shrink-0 cursor-pointer"
+                    />
+                  </label>
+                  <div className="flex gap-3 pt-2">
+                    <button 
+                      onClick={handleCancelEditPersona}
+                      className="flex-1 py-4 bg-gray-100 text-gray-600 rounded-2xl font-black uppercase tracking-widest hover:bg-gray-200 transition-all border-2 border-transparent cursor-pointer"
+                    >
+                      Cancel
+                    </button>
                     <button 
                       onClick={editingPersona ? handleUpdatePersona : handleAddPersona}
                       disabled={isLoading || !newPersonaId || !newPersonaName || !newPersonaPrompt}
-                      className="flex-[2] py-4 bg-oca-blue text-white rounded-2xl font-black uppercase tracking-widest hover:bg-oca-verdigris disabled:opacity-50 transition-all shadow-lg border-2 border-oca-blue-tint flex items-center justify-center gap-2"
+                      className="flex-[2] py-4 bg-oca-blue text-white rounded-2xl font-black uppercase tracking-widest hover:bg-oca-verdigris disabled:opacity-50 transition-all shadow-lg border-2 border-oca-blue-tint flex items-center justify-center gap-2 cursor-pointer"
                     >
                       {isLoading && <Loader2 size={20} className="animate-spin" />}
                       {isLoading ? "Processing..." : (editingPersona ? "Update Persona" : "Add Persona")}
                     </button>
                   </div>
                 </div>
-              </div>
+              </motion.div>
             </div>
+          )}
+        </AnimatePresence>
 
-            {/* Persona List */}
-            <div className="lg:col-span-2">
-              <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden">
-                <table className="w-full text-left">
-                  <thead className="bg-gray-50 border-b border-gray-200">
-                    <tr>
-                      <th className="px-6 py-4 text-sm font-semibold text-gray-700">Display Name</th>
-                      <th className="px-6 py-4 text-sm font-semibold text-gray-700">ID</th>
-                      <th className="px-6 py-4 text-sm font-semibold text-gray-700 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100">
-                    {personas.length === 0 && (
-                      <tr>
-                        <td colSpan={3} className="px-6 py-12 text-center text-gray-500">
-                          No personas created yet.
-                        </td>
-                      </tr>
+        {/* Create / Edit Activity Popover Modal */}
+        <AnimatePresence>
+          {isActivityModalOpen && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm"
+              onClick={cancelEditActivity}
+            >
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95, y: 12 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.95, y: 12 }}
+                onClick={(e) => e.stopPropagation()}
+                className="bg-white rounded-[2rem] shadow-2xl border-2 border-oca-blue w-full max-w-xl max-h-[90vh] overflow-y-auto p-8 text-oca-blue"
+              >
+                <div className="flex items-center justify-between mb-6 pb-4 border-b border-gray-100">
+                  <h3 className="text-xl font-black uppercase tracking-tight flex items-center gap-2">
+                    {editingActivity ? (
+                      <Palette size={20} className="text-oca-verdigris" />
+                    ) : (
+                      <Plus size={20} className="text-oca-verdigris" />
                     )}
-                    {personas.map((persona) => (
-                      <tr key={persona.id} className="hover:bg-gray-50 transition-colors">
-                        <td className="px-6 py-4">
-                          <div className="font-bold text-oca-blue">{persona.display_name}</div>
-                        </td>
-                        <td className="px-6 py-4 font-mono text-xs text-gray-400">
-                          {persona.persona_id}
-                        </td>
-                        <td className="px-6 py-4 text-right">
-                          <div className="flex justify-end gap-2">
-                            <button 
-                              onClick={() => handleStartEditPersona(persona)}
-                              className="p-2 text-oca-blue hover:bg-oca-blue-tint rounded-lg transition-colors border border-transparent hover:border-oca-blue"
-                              title="Edit Persona"
-                            >
-                              <Palette size={18} />
-                            </button>
-                            
-                            {confirmDeleteId === persona.id ? (
-                              <div className="flex items-center gap-2">
-                                <button 
-                                  onClick={() => handleDeletePersona(persona.id)}
-                                  className="px-2 py-1 bg-red-600 text-white text-[10px] font-bold rounded"
-                                >
-                                  Confirm
-                                </button>
-                                <button 
-                                  onClick={() => setConfirmDeleteId(null)}
-                                  className="px-2 py-1 bg-gray-200 text-gray-600 text-[10px] font-bold rounded"
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            ) : (
-                              <button 
-                                onClick={() => setConfirmDeleteId(persona.id)}
-                                className="p-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors border border-transparent hover:border-red-200"
-                              >
-                                <Trash2 size={18} />
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        </div>
+                    {editingActivity ? "Edit Activity" : "Create Activity"}
+                  </h3>
+                  <button
+                    onClick={cancelEditActivity}
+                    className="p-2 hover:bg-gray-100 rounded-full transition-colors cursor-pointer"
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
 
-        {/* Interactive AI Activities Section */}
-        <div className="mt-20">
-          <div className="flex items-center gap-4 mb-8">
-            <div className="w-12 h-12 rounded-2xl bg-oca-verdigris text-white flex items-center justify-center shadow-lg border-2 border-oca-blue-tint">
-              <ClipboardList size={24} />
-            </div>
-            <div>
-              <h2 className="text-2xl font-black uppercase tracking-tight">Interactive AI Activities</h2>
-              <p className="text-sm text-gray-500 font-medium">Create embeddable contextual task sheets or chat interfaces with persona support.</p>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 text-oca-blue">
-            {/* Create/Edit Activity Form */}
-            <div className="lg:col-span-1 space-y-6" id="activity-form-container">
-              <div className="bg-white rounded-[2rem] shadow-sm border-2 border-oca-blue p-8">
-                <h3 className="text-lg font-black uppercase tracking-tight mb-6 flex items-center gap-2">
-                  {editingActivity ? (
-                    <Palette size={20} className="text-oca-verdigris" />
-                  ) : (
-                    <Plus size={20} className="text-oca-verdigris" />
-                  )}
-                  {editingActivity ? "Edit Activity" : "Create Activity"}
-                </h3>
-                <div className="space-y-6 block">
+                <div className="space-y-5">
                   <div>
                     <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2 ml-1">Activity Name</label>
                     <input 
@@ -1996,20 +3025,27 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                   
                   <div>
                     <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2 ml-1">Associate AI Personas (Select 1 or more)</label>
-                    <p className="text-[10px] text-gray-400 mb-2 ml-1">The first chosen persona will act as the default voice.</p>
-                    <div className="max-h-40 overflow-y-auto border-2 border-gray-100 rounded-xl p-3 bg-gray-50 space-y-2">
+                    <p className="text-[10px] text-gray-400 mb-2 ml-1">The first chosen persona will act as the default voice. Both Chat Menu and Activity-Only personas can be selected.</p>
+                    <div className="max-h-44 overflow-y-auto border-2 border-gray-100 rounded-xl p-3 bg-gray-50 space-y-2">
                       {personas.map(persona => {
                         const isSelected = newActivityPersonas.includes(persona.id);
                         return (
-                          <label key={persona.id} className="flex items-center gap-3 p-2 bg-white rounded-lg border border-gray-100 hover:border-oca-blue-tint cursor-pointer select-none transition-all">
+                          <label key={persona.id} className="flex items-center gap-3 p-2.5 bg-white rounded-lg border border-gray-100 hover:border-oca-blue-tint cursor-pointer select-none transition-all">
                             <input 
                               type="checkbox"
                               checked={isSelected}
                               onChange={() => toggleSelectPersona(persona.id)}
                               className="rounded border-gray-300 text-oca-blue focus:ring-oca-blue"
                             />
-                            <div className="flex-1">
-                              <p className="text-xs font-bold text-gray-700">{persona.display_name}</p>
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-center gap-2">
+                                <p className="text-xs font-bold text-gray-700 truncate">{persona.display_name}</p>
+                                {persona.visibleInChat === false && (
+                                  <span className="px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded text-[9px] font-bold uppercase tracking-wider border border-slate-200">
+                                    Activity Only
+                                  </span>
+                                )}
+                              </div>
                               <p className="text-[9px] text-gray-400">ID: {persona.persona_id}</p>
                             </div>
                           </label>
@@ -2047,290 +3083,55 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                     </label>
                   </div>
 
-                  <div className="flex gap-3">
-                    {editingActivity && (
-                      <button 
-                        onClick={cancelEditActivity}
-                        className="flex-1 py-4 bg-gray-100 text-gray-600 rounded-2xl font-black uppercase tracking-widest hover:bg-gray-200 transition-all border-2 border-transparent"
-                      >
-                        Cancel
-                      </button>
-                    )}
+                  <div className="flex gap-3 pt-2">
+                    <button 
+                      onClick={cancelEditActivity}
+                      className="flex-1 py-4 bg-gray-100 text-gray-600 rounded-2xl font-black uppercase tracking-widest hover:bg-gray-200 transition-all border-2 border-transparent cursor-pointer"
+                    >
+                      Cancel
+                    </button>
                     <button 
                       onClick={handleSaveActivity}
                       disabled={isLoading}
-                      className="flex-1 py-4 bg-oca-blue text-white rounded-2xl font-black uppercase tracking-widest hover:bg-oca-verdigris disabled:opacity-50 transition-all flex items-center justify-center gap-2 shadow-lg active:scale-95 border-2 border-oca-blue-tint cursor-pointer"
+                      className="flex-[2] py-4 bg-oca-blue text-white rounded-2xl font-black uppercase tracking-widest hover:bg-oca-verdigris disabled:opacity-50 transition-all flex items-center justify-center gap-2 shadow-lg active:scale-95 border-2 border-oca-blue-tint cursor-pointer"
                     >
                       {isLoading ? <Loader2 size={18} className="animate-spin" /> : <Check size={18} />}
                       {editingActivity ? "Update" : "Create"}
                     </button>
                   </div>
                 </div>
-              </div>
+              </motion.div>
             </div>
+          )}
+        </AnimatePresence>
 
-            {/* Activities Table */}
-            <div className="lg:col-span-2">
-              <div className="bg-white rounded-[2rem] shadow-sm border-2 border-gray-100 overflow-hidden">
-                <div className="p-8 border-b border-gray-100 flex items-center justify-between">
-                  <h3 className="text-lg font-black uppercase tracking-tight">Existing Activities</h3>
-                  <span className="text-xs font-bold bg-indigo-50 text-indigo-600 px-3 py-1 rounded-full">
-                    {activities.length} Total
-                  </span>
+        {/* Catalogue Moodle Unit Popover Modal */}
+        <AnimatePresence>
+          {isMoodleModalOpen && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm"
+              onClick={() => setIsMoodleModalOpen(false)}
+            >
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95, y: 12 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.95, y: 12 }}
+                onClick={(e) => e.stopPropagation()}
+                className="bg-white rounded-[2rem] shadow-2xl border-2 border-oca-blue w-full max-w-lg max-h-[90vh] overflow-y-auto p-8 text-oca-blue"
+              >
+                <div className="flex items-center justify-between mb-6 pb-4 border-b border-gray-100">
+                  <h3 className="text-xl font-black uppercase tracking-tight flex items-center gap-2">
+                    <Plus size={20} className="text-oca-verdigris" />
+                    Catalogue Moodle Unit
+                  </h3>
+                  <button
+                    onClick={() => setIsMoodleModalOpen(false)}
+                    className="p-2 hover:bg-gray-100 rounded-full transition-colors cursor-pointer"
+                  >
+                    <X size={20} />
+                  </button>
                 </div>
 
-                <div className="overflow-x-auto font-sans">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="bg-gray-50 border-b border-gray-100">
-                        <th className="px-6 py-4 text-[10px] font-black uppercase tracking-widest text-gray-400">Activity Details</th>
-                        <th className="px-6 py-4 text-[10px] font-black uppercase tracking-widest text-gray-400">Associated Personas</th>
-                        <th className="px-6 py-4 text-[10px] font-black uppercase tracking-widest text-gray-400">Status & Override</th>
-                        <th className="px-6 py-4 text-[10px] font-black uppercase tracking-widest text-gray-400">Embed Codes</th>
-                        <th className="px-6 py-4 text-right text-[10px] font-black uppercase tracking-widest text-gray-400">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-100">
-                      {activities.map(activity => {
-                        const hasOverride = !!activity.systemPrompt?.trim();
-                        return (
-                          <React.Fragment key={activity.id}>
-                            <tr className="hover:bg-gray-50/55 transition-colors">
-                              <td className="px-6 py-5">
-                                <div className="font-bold text-gray-800 text-sm">{activity.name}</div>
-                                {activity.description && (
-                                  <div className="text-xs text-gray-400 mt-1 max-w-xs truncate">{activity.description}</div>
-                                )}
-                                <div className="text-[10px] text-gray-400 mt-1 font-mono">{activity.id}</div>
-                              </td>
-                              <td className="px-6 py-5">
-                                <div className="flex flex-wrap gap-1">
-                                  {activity.personaIds?.map(pId => {
-                                    const matchPersona = personas.find(p => p.id === pId);
-                                    return (
-                                      <span key={pId} className="px-2 py-0.5 bg-gray-100 text-gray-600 rounded-full text-[10px] font-medium border border-gray-200">
-                                        {matchPersona ? matchPersona.display_name : `Id: ${pId}`}
-                                      </span>
-                                    );
-                                  })}
-                                </div>
-                              </td>
-                              <td className="px-6 py-5">
-                                <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold border ${
-                                  hasOverride 
-                                    ? "bg-green-50 text-green-700 border-green-200" 
-                                    : "bg-gray-50 text-gray-500 border-gray-200"
-                                }`}>
-                                  {hasOverride ? "System Override Active" : "No Custom Override"}
-                                </span>
-                                <div className="mt-1.5 text-[9px] text-gray-400 font-bold">
-                                  {activity.ltiEnabled !== false ? "LTI 1.3 Active" : "Internal"}
-                                </div>
-                              </td>
-                              <td className="px-6 py-5">
-                                <button
-                                  onClick={() => setActiveEmbedCodesId(activeEmbedCodesId === activity.id ? null : activity.id)}
-                                  className="px-3 py-1.5 bg-indigo-50 hover:bg-slate-100 text-indigo-600 rounded-lg text-xs font-bold transition-all border border-indigo-200 flex items-center gap-1.5 cursor-pointer"
-                                >
-                                  <Code size={14} />
-                                  Embed Info
-                                </button>
-                              </td>
-                              <td className="px-6 py-5 text-right">
-                                <div className="flex items-center justify-end gap-2">
-                                  <button 
-                                    onClick={() => startEditActivity(activity)}
-                                    className="p-2 text-gray-500 hover:bg-gray-50 hover:text-oca-blue rounded-lg transition-all border border-transparent hover:border-gray-100 cursor-pointer"
-                                    title="Edit Activity"
-                                  >
-                                    <Bot size={18} />
-                                  </button>
-
-                                  {confirmDeleteActivityId === activity.id ? (
-                                    <div className="flex items-center gap-1 bg-red-50 p-1 rounded-lg border border-red-100">
-                                      <button 
-                                        onClick={() => handleDeleteActivity(activity.id)}
-                                        className="px-2 py-1 bg-red-600 text-white text-[10px] font-bold rounded hover:bg-red-700 whitespace-nowrap cursor-pointer"
-                                      >
-                                        Confirm
-                                      </button>
-                                      <button 
-                                        onClick={() => setConfirmDeleteActivityId(null)}
-                                        className="px-2 py-1 bg-gray-200 text-gray-600 text-[10px] font-bold rounded cursor-pointer"
-                                      >
-                                        Cancel
-                                      </button>
-                                    </div>
-                                  ) : (
-                                    <button 
-                                      onClick={() => setConfirmDeleteActivityId(activity.id)}
-                                      className="p-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors border border-transparent hover:border-red-200 cursor-pointer"
-                                      title="Delete Activity"
-                                    >
-                                      <Trash2 size={18} />
-                                    </button>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                            
-                            {activeEmbedCodesId === activity.id && (
-                              <tr>
-                                <td colSpan={5} className="bg-gray-50/70 px-8 py-6 border-b border-gray-100">
-                                  <div className="space-y-4">
-                                    <div className="flex items-center justify-between pb-2 border-b border-gray-200">
-                                      <h4 className="text-xs font-black uppercase tracking-wider text-indigo-900">Activity Embedding Codes</h4>
-                                      <button
-                                        onClick={() => setActiveEmbedCodesId(null)}
-                                        className="text-gray-400 hover:text-gray-600 cursor-pointer"
-                                      >
-                                        <X size={16} />
-                                      </button>
-                                    </div>
-                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-left">
-                                      <div className="space-y-1">
-                                        <span className="block text-[9px] font-black uppercase tracking-widest text-gray-400">Web Component Embed Code (iframe)</span>
-                                        <p className="text-[10px] text-gray-550 mb-1 leading-normal">Copy this code to place the full-width interactive activity on any HTML page or VLE.</p>
-                                        <div className="relative">
-                                          <textarea 
-                                            readOnly 
-                                            value={`<iframe src="${window.location.origin}/activity/${activity.id}" width="100%" height="600" style="border:1px solid #e2e8f0; border-radius:16px;" allow="microphone; camera"></iframe>`}
-                                            className="w-full bg-gray-900 text-gray-300 p-3 rounded-lg text-[10px] font-mono select-all h-20 outline-none leading-relaxed"
-                                          />
-                                          <button
-                                            onClick={() => {
-                                              navigator.clipboard.writeText(`<iframe src="${window.location.origin}/activity/${activity.id}" width="100%" height="600" style="border:1px solid #e2e8f0; border-radius:16px;" allow="microphone; camera"></iframe>`);
-                                              showNotification("Iframe embed code copied!", "success");
-                                            }}
-                                            className="absolute bottom-2 right-2 p-1.5 bg-gray-800 text-gray-400 hover:bg-gray-700 hover:text-white rounded transition-all cursor-pointer"
-                                            title="Copy Code"
-                                          >
-                                            <Copy size={12} />
-                                          </button>
-                                        </div>
-                                      </div>
-
-                                      <div className="space-y-1">
-                                        <span className="block text-[9px] font-black uppercase tracking-widest text-gray-400">LTI 1.3 / Moodle Registration URLs</span>
-                                        <p className="text-[10px] text-gray-550 mb-1 leading-normal">Use these endpoint URLs to configure this activity inside your Moodle External Tool settings.</p>
-                                        
-                                        <div className="space-y-2">
-                                          <div>
-                                            <div className="flex justify-between items-center text-[9px] text-gray-500 font-bold">
-                                              <span>Tool / Launch URL</span>
-                                              <button
-                                                onClick={() => {
-                                                  navigator.clipboard.writeText(`${window.location.origin}/lti/launch?activity=${activity.id}`);
-                                                  showNotification("Launch URL copied!", "success");
-                                                }}
-                                                className="text-indigo-600 hover:underline cursor-pointer"
-                                              >
-                                                Copy
-                                              </button>
-                                            </div>
-                                            <div className="p-2 bg-white border border-gray-200 rounded font-mono text-[9px] text-gray-600 select-all">
-                                              {window.location.origin}/lti/launch?activity={activity.id}
-                                            </div>
-                                          </div>
-                                          
-                                          <div>
-                                            <div className="flex justify-between items-center text-[9px] text-gray-500 font-bold">
-                                              <span>Initiate Login URL</span>
-                                              <button
-                                                onClick={() => {
-                                                  navigator.clipboard.writeText(`${window.location.origin}/lti/login`);
-                                                  showNotification("Login URL copied!", "success");
-                                                }}
-                                                className="text-indigo-600 hover:underline cursor-pointer"
-                                              >
-                                                Copy
-                                              </button>
-                                            </div>
-                                            <div className="p-2 bg-white border border-gray-200 rounded font-mono text-[9px] text-gray-600 select-all">
-                                              {window.location.origin}/lti/login
-                                            </div>
-                                          </div>
-
-                                          <div>
-                                            <div className="flex justify-between items-center text-[9px] text-gray-500 font-bold">
-                                              <span>Redirection URI(s)</span>
-                                              <button
-                                                onClick={() => {
-                                                  navigator.clipboard.writeText(`${window.location.origin}/lti/launch`);
-                                                  showNotification("Redirection URI copied!", "success");
-                                                }}
-                                                className="text-indigo-600 hover:underline cursor-pointer"
-                                              >
-                                                Copy
-                                              </button>
-                                            </div>
-                                            <div className="p-2 bg-white border border-gray-200 rounded font-mono text-[9px] text-gray-600 select-all">
-                                              {window.location.origin}/lti/launch
-                                            </div>
-                                          </div>
-
-                                          <div>
-                                            <div className="flex justify-between items-center text-[9px] text-gray-500 font-bold">
-                                              <span>Public Keyset URL</span>
-                                              <button
-                                                onClick={() => {
-                                                  navigator.clipboard.writeText(`${window.location.origin}/lti/keyset`);
-                                                  showNotification("Keyset URL copied!", "success");
-                                                }}
-                                                className="text-indigo-600 hover:underline cursor-pointer"
-                                              >
-                                                Copy
-                                              </button>
-                                            </div>
-                                            <div className="p-2 bg-white border border-gray-200 rounded font-mono text-[9px] text-gray-600 select-all">
-                                              {window.location.origin}/lti/keyset
-                                            </div>
-                                          </div>
-                                        </div>
-                                      </div>
-                                    </div>
-                                  </div>
-                                </td>
-                              </tr>
-                            )}
-                          </React.Fragment>
-                        );
-                      })}
-                      {activities.length === 0 && (
-                        <tr>
-                          <td colSpan={5} className="px-6 py-12 text-center text-xs text-gray-400">
-                            No activities configured. Formulate/save one in the builder on the left!
-                          </td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Moodle Cataloguing Section */}
-        <div className="mt-20">
-          <div className="flex items-center gap-4 mb-8">
-            <div className="w-12 h-12 rounded-2xl bg-oca-blue text-white flex items-center justify-center shadow-lg border-2 border-oca-blue-tint">
-              <GraduationCap size={24} />
-            </div>
-            <div>
-              <h2 className="text-2xl font-black uppercase tracking-tight">Moodle Course Cataloguing</h2>
-              <p className="text-sm text-gray-500 font-medium">Catalogue OCA Learn course units for unit-specific AI knowledge.</p>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 text-oca-blue">
-            {/* Add Unit Form */}
-            <div className="lg:col-span-1 space-y-6">
-              <div className="bg-white rounded-[2rem] shadow-sm border-2 border-oca-blue p-8">
-                <h3 className="text-lg font-black uppercase tracking-tight mb-6 flex items-center gap-2">
-                  <Plus size={20} className="text-oca-verdigris" />
-                  Catalogue Unit
-                </h3>
                 <div className="space-y-6">
                   <div>
                     <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2 ml-1">Unit Code</label>
@@ -2343,10 +3144,16 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                     />
                   </div>
                   <div className="flex gap-3">
+                    <button
+                      onClick={() => setIsMoodleModalOpen(false)}
+                      className="px-5 py-4 bg-gray-100 text-gray-600 rounded-2xl font-black uppercase tracking-widest hover:bg-gray-200 transition-all cursor-pointer"
+                    >
+                      Cancel
+                    </button>
                     <button 
                       onClick={handleCatalogueMoodleUnit}
                       disabled={isLoading || !newMoodleUnitCode}
-                      className="flex-1 py-4 bg-oca-blue text-white rounded-2xl font-black uppercase tracking-widest hover:bg-oca-verdigris disabled:opacity-50 transition-all flex items-center justify-center gap-2 shadow-lg active:scale-95 border-2 border-oca-blue-tint"
+                      className="flex-1 py-4 bg-oca-blue text-white rounded-2xl font-black uppercase tracking-widest hover:bg-oca-verdigris disabled:opacity-50 transition-all flex items-center justify-center gap-2 shadow-lg active:scale-95 border-2 border-oca-blue-tint cursor-pointer"
                     >
                       {isLoading ? <Loader2 size={20} className="animate-spin" /> : <RefreshCw size={20} />}
                       Catalogue
@@ -2354,152 +3161,63 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                     <button 
                       onClick={runMoodleDiagnostic}
                       disabled={isLoading || !newMoodleUnitCode}
-                      title="Run Diagnostic"
-                      className="p-4 bg-gray-100 text-gray-600 rounded-2xl hover:bg-oca-blue-tint hover:text-oca-blue disabled:opacity-50 transition-all border-2 border-transparent hover:border-oca-blue"
+                      title="Run Connection Diagnostic"
+                      className="px-4 py-4 bg-gray-100 text-gray-600 rounded-2xl hover:bg-oca-blue-tint hover:text-oca-blue disabled:opacity-50 transition-all border-2 border-transparent hover:border-oca-blue cursor-pointer font-bold text-xs flex items-center gap-1.5"
                     >
-                      <RefreshCw size={20} className={isLoading ? "animate-spin" : ""} />
+                      <Activity size={18} />
+                      Test
                     </button>
                   </div>
-                </div>
-              </div>
 
-              {moodleDiagnostic && (
-                <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
-                  <h3 className="text-sm font-bold mb-4 uppercase tracking-wider text-gray-400">Connection Diagnostic</h3>
-                  <div className="space-y-3">
-                    <DiagnosticItem label="Token Authentication" status={moodleDiagnostic.auth} />
-                    <DiagnosticItem label="Course Lookup" status={moodleDiagnostic.lookup} />
-                    <DiagnosticItem label="Content Access" status={moodleDiagnostic.contents} />
-                    <DiagnosticItem label="Book Module Detection" status={moodleDiagnostic.books} />
-                    <DiagnosticItem label="Book Content Extraction" status={moodleDiagnostic.chapters} />
-                  </div>
-                  {moodleDiagnostic.error && (
-                    <div className="mt-4 p-3 bg-red-50 text-red-600 text-xs rounded-lg border border-red-100">
-                      <strong>Error:</strong> {moodleDiagnostic.error}
-                    </div>
-                  )}
-                  {moodleDiagnostic.contents === false && (
-                    <div className="mt-4 p-3 bg-amber-50 text-amber-700 text-[10px] rounded-lg border border-amber-100 leading-relaxed">
-                      <strong>Fix:</strong> Ask your Moodle Admin to add <code>core_course_get_contents</code> to the Web Service functions.
-                    </div>
-                  )}
-                  {moodleDiagnostic.chapters === false && (
-                    <div className="mt-4 p-3 bg-amber-50 text-amber-700 text-[10px] rounded-lg border border-amber-100 leading-relaxed">
-                      <strong>Note:</strong> No downloadable HTML content found for books in this course. Lumen will fall back to indexing book descriptions.
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Units List */}
-            <div className="lg:col-span-2 overflow-x-auto">
-              <div className="bg-white rounded-2xl shadow-sm border border-gray-200 min-w-[700px]">
-                <table className="w-full text-left">
-                  <thead className="bg-gray-50 border-b border-gray-200">
-                    <tr>
-                      <th className="px-6 py-4 text-sm font-semibold text-gray-700">Unit Code</th>
-                      <th className="px-6 py-4 text-sm font-semibold text-gray-700">Course Name</th>
-                      <th className="px-6 py-4 text-sm font-semibold text-gray-700">Status</th>
-                      <th className="px-6 py-4 text-sm font-semibold text-gray-700 min-w-[140px] text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100">
-                    {moodleUnits.length === 0 && (
-                      <tr>
-                        <td colSpan={4} className="px-6 py-12 text-center text-gray-500">
-                          No Moodle units catalogued yet.
-                        </td>
-                      </tr>
-                    )}
-                    {moodleUnits.map((unit) => (
-                      <tr key={unit.id} className="hover:bg-gray-50 transition-colors">
-                        <td className="px-6 py-4">
-                          <div className="font-black text-oca-verdigris uppercase tracking-tight">{unit.unitCode}</div>
-                          <div className="text-[10px] text-gray-400 font-mono italic">ID: {unit.courseId}</div>
-                        </td>
-                        <td className="px-6 py-4">
-                          <div className="text-sm text-gray-700 line-clamp-1">{unit.fullname}</div>
-                        </td>
-                        <td className="px-6 py-4">
-                          <div className="flex items-center gap-2">
-                            <StatusBadge status={unit.status} />
-                            {unit.cataloguedAt && (
-                              <span className="text-[10px] text-gray-400">
-                                {new Date(unit.cataloguedAt.seconds * 1000).toLocaleDateString()}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-6 py-4 whitespace-nowrap">
-                          <div className="flex items-center justify-end gap-2">
-                            <button 
-                              onClick={() => setSelectedAuditUnit(unit)}
-                              title="Indexing Audit Report"
-                              className="p-2 text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors border border-transparent hover:border-indigo-200"
-                            >
-                              <ClipboardList size={18} />
-                            </button>
-                            <button 
-                              onClick={() => handleViewChunks(unit.unitCode)}
-                              title="View Chunks"
-                              className="p-2 text-oca-blue hover:bg-oca-blue-tint rounded-lg transition-colors border border-transparent hover:border-oca-blue"
-                            >
-                              <Eye size={18} />
-                            </button>
-                            {confirmDeleteId === unit.id ? (
-                            <div className="flex items-center gap-2">
-                              <button 
-                                onClick={() => handleDeleteMoodleUnit(unit)}
-                                className="px-3 py-1 bg-red-600 text-white text-xs font-bold rounded-lg hover:bg-red-700 transition-colors"
-                              >
-                                Confirm
-                              </button>
-                              <button 
-                                onClick={() => setConfirmDeleteId(null)}
-                                className="px-3 py-1 bg-gray-200 text-gray-600 text-xs font-bold rounded-lg hover:bg-gray-300 transition-colors"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <button 
-                              onClick={() => setConfirmDeleteId(unit.id)}
-                              disabled={isLoading}
-                              className="p-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-30"
-                            >
-                              <Trash2 size={18} />
-                            </button>
-                          )}
+                  {moodleDiagnostic && (
+                    <div className="bg-gray-50 rounded-2xl border border-gray-200 p-5">
+                      <h4 className="text-xs font-bold mb-3 uppercase tracking-wider text-gray-500">Connection Diagnostic</h4>
+                      <div className="space-y-2.5">
+                        <DiagnosticItem label="Token Authentication" status={moodleDiagnostic.auth} />
+                        <DiagnosticItem label="Course Lookup" status={moodleDiagnostic.lookup} />
+                        <DiagnosticItem label="Content Access" status={moodleDiagnostic.contents} />
+                        <DiagnosticItem label="Book Module Detection" status={moodleDiagnostic.books} />
+                        <DiagnosticItem label="Book Content Extraction" status={moodleDiagnostic.chapters} />
+                      </div>
+                      {moodleDiagnostic.error && (
+                        <div className="mt-4 p-3 bg-red-50 text-red-600 text-xs rounded-lg border border-red-100">
+                          <strong>Error:</strong> {moodleDiagnostic.error}
                         </div>
-                      </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                      )}
+                      {moodleDiagnostic.contents === false && (
+                        <div className="mt-4 p-3 bg-amber-50 text-amber-700 text-[10px] rounded-lg border border-amber-100 leading-relaxed">
+                          <strong>Fix:</strong> Ask your Moodle Admin to add <code>core_course_get_contents</code> to the Web Service functions.
+                        </div>
+                      )}
+                      {moodleDiagnostic.chapters === false && (
+                        <div className="mt-4 p-3 bg-amber-50 text-amber-700 text-[10px] rounded-lg border border-amber-100 leading-relaxed">
+                          <strong>Note:</strong> No downloadable HTML content found for books in this course. Lumen will fall back to indexing book descriptions.
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </motion.div>
             </div>
-          </div>
-        </div>
+          )}
+        </AnimatePresence>
 
-        {/* Feedback Themes Section */}
-        <div className="mt-12">
-          <div className="flex items-center gap-3 mb-6">
-            <div className="w-10 h-10 rounded-xl bg-indigo-50 flex items-center justify-center text-indigo-600">
-              <Palette size={20} />
-            </div>
-            <div>
-              <h2 className="text-xl font-bold">Creative Feedback Themes</h2>
-              <p className="text-sm text-gray-500">Configure custom prompts for different artistic disciplines.</p>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-            {/* Add / Edit Theme Form */}
-            <div className="lg:col-span-1" id="theme-form-container">
-              <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
-                <div className="flex items-center justify-between mb-4">
-                  <h3 className="text-lg font-bold flex items-center gap-2">
+        {/* Add / Edit Theme Popover Modal */}
+        <AnimatePresence>
+          {isThemeModalOpen && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm"
+              onClick={handleCancelEditTheme}
+            >
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95, y: 12 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.95, y: 12 }}
+                onClick={(e) => e.stopPropagation()}
+                className="bg-white rounded-[2rem] shadow-2xl border-2 border-indigo-200 w-full max-w-lg max-h-[90vh] overflow-y-auto p-8"
+              >
+                <div className="flex items-center justify-between mb-6 pb-4 border-b border-gray-100">
+                  <h3 className="text-xl font-bold flex items-center gap-2 text-gray-900">
                     {editingTheme ? (
                       <>
                         <Pencil size={18} className="text-indigo-600" />
@@ -2512,20 +3230,14 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                       </>
                     )}
                   </h3>
-                  {editingTheme && (
-                    <button 
-                      onClick={handleCancelEditTheme}
-                      className="text-xs font-semibold text-gray-500 hover:text-gray-800 underline"
-                    >
-                      Cancel
-                    </button>
-                  )}
+                  <button
+                    onClick={handleCancelEditTheme}
+                    className="p-2 hover:bg-gray-100 rounded-full transition-colors cursor-pointer"
+                  >
+                    <X size={20} />
+                  </button>
                 </div>
-                {editingTheme && (
-                  <div className="mb-4 p-2.5 bg-indigo-50 border border-indigo-100 rounded-lg text-xs text-indigo-700 flex items-center justify-between">
-                    <span>Editing: <strong>{editingTheme.name}</strong></span>
-                  </div>
-                )}
+
                 <div className="space-y-4">
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-1">Theme Name</label>
@@ -2534,7 +3246,7 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                       value={newThemeName}
                       onChange={(e) => setNewThemeName(e.target.value)}
                       placeholder="e.g. Photography"
-                      className="w-full px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none"
+                      className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none"
                     />
                   </div>
                   <div>
@@ -2544,110 +3256,29 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
                       onChange={(e) => setNewThemePrompt(e.target.value)}
                       placeholder="You are an expert tutor in..."
                       rows={6}
-                      className="w-full px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none text-xs"
+                      className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none text-xs"
                     />
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex gap-3 pt-2">
+                    <button 
+                      onClick={handleCancelEditTheme}
+                      className="flex-1 py-3 bg-gray-100 text-gray-700 rounded-xl font-semibold hover:bg-gray-200 transition-colors cursor-pointer"
+                    >
+                      Cancel
+                    </button>
                     <button 
                       onClick={editingTheme ? handleUpdateTheme : handleAddTheme}
                       disabled={isLoading || !newThemeName || !newThemePrompt}
-                      className="flex-1 py-3 bg-indigo-600 text-white rounded-xl font-semibold hover:bg-indigo-700 disabled:opacity-50 transition-colors"
+                      className="flex-[2] py-3 bg-indigo-600 text-white rounded-xl font-semibold hover:bg-indigo-700 disabled:opacity-50 transition-colors cursor-pointer"
                     >
                       {editingTheme ? "Update Theme" : "Save Theme"}
                     </button>
-                    {editingTheme && (
-                      <button 
-                        onClick={handleCancelEditTheme}
-                        className="px-4 py-3 bg-gray-100 text-gray-700 rounded-xl font-semibold hover:bg-gray-200 transition-colors text-xs"
-                      >
-                        Cancel
-                      </button>
-                    )}
                   </div>
                 </div>
-              </div>
+              </motion.div>
             </div>
-
-            {/* Themes List */}
-            <div className="lg:col-span-2">
-              <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden">
-                <div className="p-6 border-b border-gray-100">
-                  <h3 className="font-bold">Existing Themes</h3>
-                </div>
-                <div className="divide-y divide-gray-100 max-h-[500px] overflow-y-auto">
-                  {themes.length === 0 && (
-                    <div className="p-12 text-center text-gray-500">
-                      No themes configured yet.
-                    </div>
-                  )}
-                  {themes.map((theme) => {
-                    const isEditingThis = editingTheme?.id === theme.id;
-                    return (
-                      <div 
-                        key={theme.id} 
-                        className={cn(
-                          "p-6 transition-colors group relative border-l-4",
-                          isEditingThis 
-                            ? "bg-indigo-50/50 border-l-indigo-600" 
-                            : "hover:bg-gray-50 border-l-transparent"
-                        )}
-                      >
-                        <div className="flex justify-between items-start mb-2">
-                          <div className="flex items-center gap-2">
-                            <h4 className="font-bold text-indigo-600">{theme.name}</h4>
-                            {isEditingThis && (
-                              <span className="text-[10px] bg-indigo-100 text-indigo-700 font-semibold px-2 py-0.5 rounded-full">
-                                Editing
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-1">
-                            <button 
-                              onClick={() => handleStartEditTheme(theme)}
-                              disabled={isLoading}
-                              className="p-1.5 text-indigo-600 hover:bg-indigo-100/60 rounded-lg transition-all"
-                              title="Edit Prompt"
-                            >
-                              <Pencil size={16} />
-                            </button>
-                            {confirmDeleteId === theme.id ? (
-                              <div className="flex items-center gap-1 ml-1">
-                                <button 
-                                  onClick={() => handleDeleteTheme(theme.id)}
-                                  className="px-2 py-1 bg-red-600 text-white text-[10px] font-bold rounded hover:bg-red-700 transition-colors"
-                                >
-                                  Confirm
-                                </button>
-                                <button 
-                                  onClick={() => setConfirmDeleteId(null)}
-                                  className="px-2 py-1 bg-gray-200 text-gray-600 text-[10px] font-bold rounded hover:bg-gray-300 transition-colors"
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            ) : (
-                              <button 
-                                onClick={() => setConfirmDeleteId(theme.id)}
-                                disabled={isLoading}
-                                className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg transition-all disabled:opacity-30"
-                                title="Delete Theme"
-                              >
-                                <Trash2 size={16} />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                        <p className="text-xs text-gray-600 line-clamp-4 leading-relaxed italic whitespace-pre-wrap">
-                          "{theme.prompt}"
-                        </p>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+          )}
+        </AnimatePresence>
 
         {/* Chunks Modal */}
         <AnimatePresence>
@@ -3240,6 +3871,178 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
           </div>
         </div>
 
+        {/* Google Analytics 4 & Tag Manager Section */}
+        <div className="mt-12 bg-white rounded-[2.5rem] shadow-sm border-2 border-oca-blue p-8">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8 pb-6 border-b border-gray-100">
+            <div className="flex items-center gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-oca-blue text-white flex items-center justify-center shadow-lg border-2 border-white/20">
+                <BarChart3 size={24} />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <h2 className="text-2xl font-black uppercase tracking-tight">Google Analytics &amp; Tag Manager</h2>
+                  <span
+                    className={cn(
+                      "px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider border",
+                      !analyticsEnabledInput
+                        ? "bg-amber-50 text-amber-700 border-amber-200"
+                        : gaMeasurementIdInput.trim() || gtmContainerIdInput.trim()
+                          ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                          : "bg-gray-100 text-gray-500 border-gray-200"
+                    )}
+                  >
+                    {!analyticsEnabledInput
+                      ? "Tracking Paused"
+                      : gaMeasurementIdInput.trim() && gtmContainerIdInput.trim()
+                        ? "GA4 + GTM Connected"
+                        : gtmContainerIdInput.trim()
+                          ? "GTM Connected"
+                          : gaMeasurementIdInput.trim()
+                            ? "GA4 Connected"
+                            : "Not Configured"}
+                  </span>
+                </div>
+                <p className="text-sm text-gray-500 font-medium mt-1">
+                  Connect your Google Tag Manager container and/or Google Analytics 4 property to measure engagement across Lumen.
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={fetchAnalyticsConfig}
+              className="p-2.5 bg-gray-50 hover:bg-gray-100 text-gray-600 rounded-xl transition-colors border border-gray-200 self-start md:self-auto cursor-pointer"
+              title="Refresh analytics settings"
+            >
+              <RefreshCw size={16} />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+            <div className="lg:col-span-7 space-y-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1.5 ml-1">
+                    Google Tag Manager Container ID
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="GTM-XXXXXXX"
+                    value={gtmContainerIdInput}
+                    onChange={(e) => setGtmContainerIdInput(e.target.value)}
+                    className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-100 rounded-xl text-sm font-mono text-oca-blue focus:ring-2 focus:ring-oca-blue focus:border-oca-blue outline-none transition-all uppercase"
+                  />
+                  {gtmContainerIdInput.trim() && !isValidGtmId(gtmContainerIdInput) && (
+                    <p className="text-[10px] text-red-500 font-bold mt-1 ml-1">
+                      Must match GTM-XXXXXXX
+                    </p>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1.5 ml-1">
+                    GA4 Measurement ID (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="G-XXXXXXXXXX"
+                    value={gaMeasurementIdInput}
+                    onChange={(e) => setGaMeasurementIdInput(e.target.value)}
+                    className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-100 rounded-xl text-sm font-mono text-oca-blue focus:ring-2 focus:ring-oca-blue focus:border-oca-blue outline-none transition-all uppercase"
+                  />
+                  {gaMeasurementIdInput.trim() && !isValidGaId(gaMeasurementIdInput) && (
+                    <p className="text-[10px] text-red-500 font-bold mt-1 ml-1">
+                      Must match G-XXXXXXXXXX
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                <label className="flex items-start justify-between gap-3 cursor-pointer p-4 bg-gray-50 rounded-2xl border border-gray-100">
+                  <div>
+                    <span className="text-xs font-bold text-gray-800 block">Enable Analytics Tracking</span>
+                    <span className="text-[10px] text-gray-500">
+                      Load GTM/GA4 scripts and record anonymous usage events.
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={analyticsEnabledInput}
+                    onChange={(e) => setAnalyticsEnabledInput(e.target.checked)}
+                    className="w-5 h-5 mt-0.5 accent-oca-blue rounded cursor-pointer"
+                  />
+                </label>
+
+                <label className="flex items-start justify-between gap-3 cursor-pointer p-4 bg-gray-50 rounded-2xl border border-gray-100">
+                  <div>
+                    <span className="text-xs font-bold text-gray-800 block">Track Embedded Widgets &amp; LTI</span>
+                    <span className="text-[10px] text-gray-500">
+                      Include Moodle iframe views (/widget, /activity, /lti).
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={analyticsTrackWidgetsInput}
+                    onChange={(e) => setAnalyticsTrackWidgetsInput(e.target.checked)}
+                    className="w-5 h-5 mt-0.5 accent-oca-blue rounded cursor-pointer"
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-wrap gap-3 pt-1">
+                <button
+                  onClick={handleSaveAnalyticsConfig}
+                  disabled={isSavingAnalytics}
+                  className="flex-1 min-w-[220px] py-4 px-6 bg-oca-blue text-white rounded-2xl font-black uppercase tracking-widest text-xs hover:bg-oca-verdigris disabled:opacity-50 transition-all shadow-lg active:scale-95 border-2 border-oca-blue-tint flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {isSavingAnalytics ? <Loader2 size={16} className="animate-spin" /> : <CheckCircle size={16} />}
+                  Save Analytics Configuration
+                </button>
+                <button
+                  onClick={handleSendTestAnalyticsEvent}
+                  type="button"
+                  className="py-4 px-5 bg-white hover:bg-oca-blue-tint text-oca-blue border-2 border-oca-blue rounded-2xl font-black uppercase tracking-widest text-xs transition-all active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Send size={15} />
+                  Send Test Event
+                </button>
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 space-y-4">
+              <div className="bg-gray-50 rounded-2xl p-5 border border-gray-200 space-y-3">
+                <h4 className="text-[10px] font-black uppercase tracking-widest text-gray-500">
+                  Events Sent Automatically (Privacy-Safe, No PII)
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono text-gray-700">
+                  <div className="bg-white px-3 py-1.5 rounded-lg border border-gray-100">page_view / lumen_page_view</div>
+                  <div className="bg-white px-3 py-1.5 rounded-lg border border-gray-100">lumen_widget_open</div>
+                  <div className="bg-white px-3 py-1.5 rounded-lg border border-gray-100">lumen_chat_message_sent</div>
+                  <div className="bg-white px-3 py-1.5 rounded-lg border border-gray-100">lumen_feedback_submitted</div>
+                  <div className="bg-white px-3 py-1.5 rounded-lg border border-gray-100">lumen_audio_tool_open</div>
+                  <div className="bg-white px-3 py-1.5 rounded-lg border border-gray-100">lumen_audio_generated</div>
+                  <div className="bg-white px-3 py-1.5 rounded-lg border border-gray-100">lumen_study_schedule_generated</div>
+                  <div className="bg-white px-3 py-1.5 rounded-lg border border-gray-100">lumen_login</div>
+                </div>
+                <p className="text-[11px] text-gray-500 leading-relaxed pt-1">
+                  User emails, IDs, and prompt contents are never forwarded to Google Analytics or Tag Manager.
+                </p>
+              </div>
+
+              <div className="flex items-start gap-3 p-4 bg-amber-50 rounded-2xl border border-amber-100 text-xs text-amber-900 leading-relaxed">
+                <AlertCircle size={18} className="text-amber-600 mt-0.5 flex-shrink-0" />
+                <div>
+                  <strong>Using GTM with GA4:</strong> If your GA4 Google Tag is already deployed inside your Tag Manager container, enter only your <code>GTM-XXXXXXX</code> ID and leave the standalone GA4 Measurement ID blank to avoid double-counting page views. In GTM, trigger SPA route changes on custom event <code>lumen_page_view</code>.
+                  {analyticsSource && analyticsSource !== "unconfigured" && (
+                    <span className="block mt-1 text-[10px] uppercase tracking-wider text-amber-700 font-bold">
+                      Active source: {analyticsSource.replace("_", " ")}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         {/* Embed Section */}
         <div className="mt-12 bg-white rounded-2xl shadow-sm border border-gray-200 p-8">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6 pb-4 border-b border-gray-150">
@@ -3474,6 +4277,82 @@ When increasing shutter speed by one full stop (e.g., 1/125s to 1/250s), the pho
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+function TablePagination({
+  currentPage,
+  totalItems,
+  pageSize = 15,
+  onPageChange,
+  itemLabel = "items",
+}: {
+  currentPage: number;
+  totalItems: number;
+  pageSize?: number;
+  onPageChange: (page: number) => void;
+  itemLabel?: string;
+}) {
+  if (totalItems === 0) return null;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const safePage = Math.min(Math.max(1, currentPage), totalPages);
+  const start = (safePage - 1) * pageSize + 1;
+  const end = Math.min(totalItems, safePage * pageSize);
+
+  return (
+    <div className="px-6 py-4 bg-gray-50/70 border-t border-gray-200 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-gray-500">
+      <span className="font-medium">
+        Showing <strong className="text-oca-blue">{start}&ndash;{end}</strong> of{" "}
+        <strong className="text-oca-blue">{totalItems}</strong> {itemLabel}
+      </span>
+      {totalPages > 1 && (
+        <div className="flex items-center gap-1.5">
+          <button
+            onClick={() => onPageChange(Math.max(1, safePage - 1))}
+            disabled={safePage <= 1}
+            className="inline-flex items-center gap-1 px-3 py-1.5 bg-white border border-gray-200 rounded-lg font-bold text-gray-700 hover:bg-oca-blue-tint hover:text-oca-blue hover:border-oca-blue disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
+          >
+            <ChevronLeft size={14} />
+            Prev
+          </button>
+          {Array.from({ length: totalPages }, (_, idx) => idx + 1)
+            .filter(p => p === 1 || p === totalPages || Math.abs(p - safePage) <= 1)
+            .reduce<(number | "ellipsis")[]>((acc, p, idx, arr) => {
+              if (idx > 0 && p - arr[idx - 1] > 1) acc.push("ellipsis");
+              acc.push(p);
+              return acc;
+            }, [])
+            .map((entry, idx) =>
+              entry === "ellipsis" ? (
+                <span key={`ell-${idx}`} className="px-1.5 text-gray-400">
+                  &hellip;
+                </span>
+              ) : (
+                <button
+                  key={entry}
+                  onClick={() => onPageChange(entry)}
+                  className={cn(
+                    "w-8 h-8 rounded-lg font-bold transition-colors cursor-pointer",
+                    entry === safePage
+                      ? "bg-oca-blue text-white shadow-xs"
+                      : "bg-white border border-gray-200 text-gray-600 hover:bg-oca-blue-tint hover:text-oca-blue"
+                  )}
+                >
+                  {entry}
+                </button>
+              )
+            )}
+          <button
+            onClick={() => onPageChange(Math.min(totalPages, safePage + 1))}
+            disabled={safePage >= totalPages}
+            className="inline-flex items-center gap-1 px-3 py-1.5 bg-white border border-gray-200 rounded-lg font-bold text-gray-700 hover:bg-oca-blue-tint hover:text-oca-blue hover:border-oca-blue disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
+          >
+            Next
+            <ChevronRight size={14} />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,12 +1,11 @@
 import express from "express";
-import { createServer as createViteServer } from "vite";
 import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
 import { google } from "googleapis";
-import admin from "firebase-admin";
-import { getFirestore, FieldValue } from "firebase-admin/firestore";
+import { getAuth, type DecodedIdToken } from "firebase-admin/auth";
+import { FieldValue } from "firebase-admin/firestore";
 import cookieParser from "cookie-parser";
 import AdmZip from "adm-zip";
 import mammoth from "mammoth";
@@ -16,7 +15,9 @@ import {
   parseDocumentBuffer, 
   getDocumentAiConfig, 
   saveDocumentAiConfig,
-  createSemanticChunks 
+  createSemanticChunks,
+  getAdminApp,
+  getAdminFirestore
 } from "./server/documentAiService";
 import {
   UK_VOICES,
@@ -39,17 +40,15 @@ try {
   console.warn("Failed to load firebase-applet-config.json:", err);
 }
 
-// Initialize Firebase Admin
-if (firebaseConfig.projectId) {
-  process.env.FIREBASE_PROJECT_ID = firebaseConfig.projectId;
-  process.env.GCLOUD_PROJECT = firebaseConfig.projectId;
+// Ensure Firebase Admin SDK uses the configured project & quota project (avoids ADC billing/API checks on preview runtime project)
+if (firebaseConfig.projectId && firebaseConfig.projectId !== "remixed-project-id") {
+  process.env.FIREBASE_PROJECT_ID ||= firebaseConfig.projectId;
+  process.env.GCLOUD_PROJECT ||= firebaseConfig.projectId;
+  process.env.GOOGLE_CLOUD_QUOTA_PROJECT ||= firebaseConfig.projectId;
 }
 
-if (admin.apps.length === 0) {
-  admin.initializeApp({
-    projectId: firebaseConfig?.projectId
-  });
-}
+const adminApp = getAdminApp();
+const adminAuth = getAuth(adminApp);
 
 
 // Helper for fetch with exponential backoff on 429s
@@ -606,13 +605,13 @@ async function startServer() {
             if (email) {
               try {
                 // Find existing user by email
-                const userRecord = await admin.auth().getUserByEmail(email);
+                const userRecord = await adminAuth.getUserByEmail(email);
                 firebaseUid = userRecord.uid;
                 console.log(`LTI Launch: Found existing Firebase user ${firebaseUid} for email ${email}`);
               } catch (authErr: any) {
                 if (authErr.code === "auth/user-not-found") {
                   // Create a new user for this email so they map to the same account later
-                  const newUser = await admin.auth().createUser({
+                  const newUser = await adminAuth.createUser({
                     email,
                     emailVerified: true,
                     displayName: name,
@@ -627,12 +626,12 @@ async function startServer() {
               // Fallback using sub
               const subUid = `lti_${moodleSub}`;
               try {
-                const userRecord = await admin.auth().getUser(subUid);
+                const userRecord = await adminAuth.getUser(subUid);
                 firebaseUid = userRecord.uid;
                 console.log(`LTI Launch: Found existing LTI-sub user ${firebaseUid}`);
               } catch (authErr: any) {
                 if (authErr.code === "auth/user-not-found") {
-                  const newUser = await admin.auth().createUser({
+                  const newUser = await adminAuth.createUser({
                     uid: subUid,
                     displayName: name,
                   });
@@ -770,7 +769,7 @@ async function startServer() {
       if (!idToken) return res.status(400).json({ error: "Missing idToken" });
 
       // Verify the ID token
-      const decodedToken = await admin.auth().verifyIdToken(idToken);
+      const decodedToken = await adminAuth.verifyIdToken(idToken);
       const uid = decodedToken.uid;
 
       // Set a long-lived session cookie for the root domain
@@ -802,7 +801,7 @@ async function startServer() {
       let email: string | undefined = undefined;
       let emailVerified: boolean | undefined = undefined;
       try {
-        const userRecord = await admin.auth().getUser(uid);
+        const userRecord = await adminAuth.getUser(uid);
         email = userRecord.email;
         emailVerified = userRecord.emailVerified;
       } catch (userErr) {
@@ -820,7 +819,7 @@ async function startServer() {
       // Generate a client custom token to sync the Firebase Client Auth SDK in iframes/embeds
       let customToken = "";
       try {
-        customToken = await admin.auth().createCustomToken(uid, additionalClaims);
+        customToken = await adminAuth.createCustomToken(uid, additionalClaims);
       } catch (tokenErr: any) {
         console.warn("Could not sign custom token for client SDK sync (expected in sandbox environments without signBlob permissions):", tokenErr.message);
       }
@@ -839,7 +838,7 @@ async function startServer() {
         return res.status(401).json({ error: "Not authenticated" });
       }
 
-      const firestore = getFirestore(firebaseConfig.firestoreDatabaseId);
+      const firestore = getAdminFirestore();
       const snapshot = await firestore.collection("activities").orderBy("createdAt", "desc").get();
       const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
       res.json(list);
@@ -857,7 +856,7 @@ async function startServer() {
       }
 
       const { id } = req.params;
-      const firestore = getFirestore(firebaseConfig.firestoreDatabaseId);
+      const firestore = getAdminFirestore();
       const docSnap = await firestore.collection("activities").doc(id).get();
       if (!docSnap.exists) {
         return res.status(404).json({ error: "Activity not found" });
@@ -999,7 +998,7 @@ async function startServer() {
     return { staff, admin, groupCheckError };
   }
 
-  function isRequestAdmin(decoded: admin.auth.DecodedIdToken): boolean {
+  function isRequestAdmin(decoded: DecodedIdToken): boolean {
     const email = (decoded.email || "").toLowerCase();
     return (
       decoded.admin === true ||
@@ -1018,7 +1017,14 @@ async function startServer() {
       const { idToken } = req.body;
       if (!idToken) return res.status(400).json({ error: "Missing idToken" });
 
-      const decoded = await admin.auth().verifyIdToken(idToken);
+      let decoded: DecodedIdToken;
+      try {
+        decoded = await adminAuth.verifyIdToken(idToken);
+      } catch (verifyErr: any) {
+        console.warn("Staff session token verification failed:", verifyErr?.message || verifyErr);
+        return res.status(401).json({ error: verifyErr?.message || "Invalid token" });
+      }
+
       const email = (decoded.email || "").toLowerCase();
       if (!email || !email.endsWith("@oca.ac.uk")) {
         return res.status(403).json({ error: "Access restricted to @oca.ac.uk accounts" });
@@ -1052,10 +1058,18 @@ async function startServer() {
       // with Google — it only needs getIdToken(true) to pick these up.
       // Do NOT call createCustomToken here: that requires iam.serviceAccounts.signBlob,
       // which Cloud Run's runtime SA often lacks (same constraint as LTI custom tokens).
-      await admin.auth().setCustomUserClaims(decoded.uid, {
-        staff: claims.staff,
-        admin: claims.admin,
-      });
+      let claimsSynced = false;
+      let warning: string | undefined;
+      try {
+        await adminAuth.setCustomUserClaims(decoded.uid, {
+          staff: claims.staff,
+          admin: claims.admin,
+        });
+        claimsSynced = true;
+      } catch (claimsErr: any) {
+        warning = claimsErr?.message || String(claimsErr);
+        console.warn("Staff custom claims sync skipped (IAM/API setup may be pending):", warning);
+      }
 
       res.json({
         status: "success",
@@ -1063,10 +1077,12 @@ async function startServer() {
         email,
         staff: claims.staff,
         admin: claims.admin,
+        claimsSynced,
+        ...(warning ? { warning } : {}),
       });
     } catch (error: any) {
-      console.error("Staff session error:", error);
-      res.status(401).json({ error: error.message || "Invalid token" });
+      console.error("Staff session unexpected error:", error);
+      res.status(500).json({ error: error.message || "Staff session failed" });
     }
   });
 
@@ -1080,12 +1096,12 @@ async function startServer() {
       const idToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : req.body?.idToken;
       if (!idToken) return res.status(401).json({ error: "Missing Authorization bearer token" });
 
-      const decoded = await admin.auth().verifyIdToken(idToken);
+      const decoded = await adminAuth.verifyIdToken(idToken);
       if (!isRequestAdmin(decoded)) {
         return res.status(403).json({ error: "Admin only" });
       }
 
-      const firestore = getFirestore(firebaseConfig.firestoreDatabaseId);
+      const firestore = getAdminFirestore();
       let foldersUpdated = 0;
       let chunksUpdated = 0;
 
@@ -1135,7 +1151,7 @@ async function startServer() {
   // Rate Limiting Logic
   async function checkRateLimit() {
     try {
-      const firestore = getFirestore(firebaseConfig.firestoreDatabaseId);
+      const firestore = getAdminFirestore();
       const today = new Date().toISOString().split('T')[0];
       const statsRef = firestore.collection('stats').doc('daily_usage');
       const settingsRef = firestore.collection('settings').doc('rate_limit');
@@ -1174,7 +1190,7 @@ async function startServer() {
 
   async function incrementUsage() {
     try {
-      const firestore = getFirestore(firebaseConfig.firestoreDatabaseId);
+      const firestore = getAdminFirestore();
       const today = new Date().toISOString().split('T')[0];
       const statsRef = firestore.collection('stats').doc('daily_usage');
       
@@ -1226,7 +1242,7 @@ async function startServer() {
 
       if (activityId) {
         try {
-          const firestore = getFirestore(firebaseConfig.firestoreDatabaseId);
+          const firestore = getAdminFirestore();
           const activityDoc = await firestore.collection('activities').doc(activityId).get();
           if (activityDoc.exists) {
             const actData = activityDoc.data();
@@ -1244,7 +1260,7 @@ async function startServer() {
 
       if (activePersonaId) {
         try {
-          const firestore = getFirestore(firebaseConfig.firestoreDatabaseId);
+          const firestore = getAdminFirestore();
           const personaDoc = await firestore.collection('personas').doc(activePersonaId).get();
           if (personaDoc.exists) {
             const personaData = personaDoc.data();
@@ -1367,7 +1383,7 @@ async function startServer() {
           const modelText = data.candidates?.[0]?.content?.parts?.[0]?.text;
 
           if (userText && modelText) {
-            const firestore = getFirestore(firebaseConfig.firestoreDatabaseId);
+            const firestore = getAdminFirestore();
             const currentSessionId = activityId ? `activity_${activityId}` : "default";
 
             const userDocData = {
@@ -1857,7 +1873,7 @@ async function startServer() {
     }
 
     const formattedUnit = unitCode.trim();
-    const firestore = getFirestore(firebaseConfig.firestoreDatabaseId);
+    const firestore = getAdminFirestore();
 
     try {
       console.log(`[Indexer] Starting Moodle indexing for unit: ${formattedUnit}`);
@@ -2272,6 +2288,23 @@ async function startServer() {
 
   app.post("/api/document-ai/config", async (req, res) => {
     try {
+      const authHeader = String(req.headers.authorization || "");
+      const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      if (!token) {
+        return res.status(401).json({ error: "Authentication required" });
+      }
+
+      let decoded: DecodedIdToken;
+      try {
+        decoded = await adminAuth.verifyIdToken(token);
+      } catch {
+        return res.status(401).json({ error: "Invalid or expired authentication token" });
+      }
+
+      if (!isRequestAdmin(decoded)) {
+        return res.status(403).json({ error: "Admin privileges required" });
+      }
+
       const { processorId, location, projectId, enableDocumentAi } = req.body;
       const updatedConfig = await saveDocumentAiConfig({
         processorId,
@@ -2288,6 +2321,162 @@ async function startServer() {
     } catch (err: any) {
       console.error("[DocumentAI] Failed to save config:", err);
       res.status(500).json({ error: "Failed to save Document AI configuration", details: err.message });
+    }
+  });
+
+  // Google Analytics 4 & Google Tag Manager Configuration API
+  const ANALYTICS_CONFIG_PATH = path.join(process.cwd(), "analytics_saved_config.json");
+  const GA_ID_PATTERN = /^G-[A-Z0-9]{4,20}$/i;
+  const GTM_ID_PATTERN = /^GTM-[A-Z0-9]{4,20}$/i;
+
+  interface StoredAnalyticsConfig {
+    gaMeasurementId: string;
+    gtmContainerId: string;
+    enabled: boolean;
+    trackWidgets: boolean;
+    updatedAt?: string;
+    source?: string;
+  }
+
+  async function getAnalyticsConfig(): Promise<StoredAnalyticsConfig> {
+    const envGa = (process.env.VITE_GA_MEASUREMENT_ID || process.env.GA_MEASUREMENT_ID || "").trim().toUpperCase();
+    const envGtm = (process.env.VITE_GTM_ID || process.env.GTM_ID || "").trim().toUpperCase();
+    const fbGa = String(firebaseConfig?.measurementId || "").trim().toUpperCase();
+
+    let config: StoredAnalyticsConfig = {
+      gaMeasurementId: GA_ID_PATTERN.test(envGa) ? envGa : GA_ID_PATTERN.test(fbGa) ? fbGa : "",
+      gtmContainerId: GTM_ID_PATTERN.test(envGtm) ? envGtm : "",
+      enabled: true,
+      trackWidgets: true,
+      source: envGa || envGtm ? "env" : fbGa ? "firebase_config" : "unconfigured",
+    };
+
+    // Prefer local server-persisted admin configuration if present
+    if (fs.existsSync(ANALYTICS_CONFIG_PATH)) {
+      try {
+        const saved = JSON.parse(fs.readFileSync(ANALYTICS_CONFIG_PATH, "utf8"));
+        const savedGa = typeof saved.gaMeasurementId === "string" ? saved.gaMeasurementId.trim().toUpperCase() : "";
+        const savedGtm = typeof saved.gtmContainerId === "string" ? saved.gtmContainerId.trim().toUpperCase() : "";
+        config = {
+          gaMeasurementId: savedGa && GA_ID_PATTERN.test(savedGa) ? savedGa : "",
+          gtmContainerId: savedGtm && GTM_ID_PATTERN.test(savedGtm) ? savedGtm : "",
+          enabled: saved.enabled !== undefined ? Boolean(saved.enabled) : true,
+          trackWidgets: saved.trackWidgets !== undefined ? Boolean(saved.trackWidgets) : true,
+          updatedAt: saved.updatedAt,
+          source: "saved_config",
+        };
+        return config;
+      } catch (err) {
+        console.warn("[Analytics] Failed to read saved analytics config file:", err);
+      }
+    }
+
+    // Quietly try Firestore settings/google_analytics if local file doesn't exist yet
+    try {
+      const firestore = getAdminFirestore();
+      const snap = await firestore.collection("settings").doc("google_analytics").get();
+      if (snap.exists) {
+        const data = snap.data() || {};
+        const fsGa = typeof data.gaMeasurementId === "string" ? data.gaMeasurementId.trim().toUpperCase() : "";
+        const fsGtm = typeof data.gtmContainerId === "string" ? data.gtmContainerId.trim().toUpperCase() : "";
+        config = {
+          gaMeasurementId: fsGa && GA_ID_PATTERN.test(fsGa) ? fsGa : "",
+          gtmContainerId: fsGtm && GTM_ID_PATTERN.test(fsGtm) ? fsGtm : "",
+          enabled: data.enabled !== undefined ? Boolean(data.enabled) : true,
+          trackWidgets: data.trackWidgets !== undefined ? Boolean(data.trackWidgets) : true,
+          source: "firestore",
+        };
+      }
+    } catch {
+      // Gracefully ignore cross-project Admin SDK permission errors
+    }
+
+    return config;
+  }
+
+  app.get("/api/analytics/config", async (_req, res) => {
+    try {
+      const config = await getAnalyticsConfig();
+      res.json({
+        success: true,
+        gaMeasurementId: config.gaMeasurementId,
+        gtmContainerId: config.gtmContainerId,
+        enabled: config.enabled,
+        trackWidgets: config.trackWidgets,
+        source: config.source,
+      });
+    } catch (err: any) {
+      console.error("[Analytics] Failed to load config:", err);
+      res.status(500).json({ error: "Failed to load analytics configuration" });
+    }
+  });
+
+  app.post("/api/analytics/config", async (req, res) => {
+    try {
+      const authHeader = String(req.headers.authorization || "");
+      const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      if (!token) {
+        return res.status(401).json({ error: "Authentication required" });
+      }
+
+      let decoded: DecodedIdToken;
+      try {
+        decoded = await adminAuth.verifyIdToken(token);
+      } catch {
+        return res.status(401).json({ error: "Invalid or expired authentication token" });
+      }
+
+      if (!isRequestAdmin(decoded)) {
+        return res.status(403).json({ error: "Admin privileges required" });
+      }
+
+      const rawGa = typeof req.body?.gaMeasurementId === "string" ? req.body.gaMeasurementId.trim().toUpperCase() : "";
+      const rawGtm = typeof req.body?.gtmContainerId === "string" ? req.body.gtmContainerId.trim().toUpperCase() : "";
+      const enabled = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : true;
+      const trackWidgets = req.body?.trackWidgets !== undefined ? Boolean(req.body.trackWidgets) : true;
+
+      if (rawGa && !GA_ID_PATTERN.test(rawGa)) {
+        return res.status(400).json({ error: "Invalid GA4 Measurement ID format. Expected G-XXXXXXXXXX." });
+      }
+      if (rawGtm && !GTM_ID_PATTERN.test(rawGtm)) {
+        return res.status(400).json({ error: "Invalid GTM Container ID format. Expected GTM-XXXXXXX." });
+      }
+
+      const nextConfig: StoredAnalyticsConfig = {
+        gaMeasurementId: rawGa,
+        gtmContainerId: rawGtm,
+        enabled,
+        trackWidgets,
+        updatedAt: new Date().toISOString(),
+        source: "saved_config",
+      };
+
+      fs.writeFileSync(ANALYTICS_CONFIG_PATH, JSON.stringify(nextConfig, null, 2), "utf8");
+
+      // Best-effort Firestore sync (client AdminPanel also writes directly with admin token)
+      try {
+        const firestore = getAdminFirestore();
+        await firestore.collection("settings").doc("google_analytics").set(
+          {
+            gaMeasurementId: nextConfig.gaMeasurementId,
+            gtmContainerId: nextConfig.gtmContainerId,
+            enabled: nextConfig.enabled,
+            trackWidgets: nextConfig.trackWidgets,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch {
+        // Ignore cross-project Admin SDK permission errors
+      }
+
+      res.json({
+        success: true,
+        config: nextConfig,
+      });
+    } catch (err: any) {
+      console.error("[Analytics] Failed to save config:", err);
+      res.status(500).json({ error: "Failed to save analytics configuration" });
     }
   });
 
@@ -2639,6 +2828,7 @@ async function startServer() {
 
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",

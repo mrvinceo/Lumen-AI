@@ -113,7 +113,8 @@
         "display_name": { "type": "string", "description": "The public name of the persona." },
         "system_prompt": { "type": "string", "description": "The dynamic instructions for the AI." },
         "greeting_message": { "type": "string", "description": "Optional custom welcome message." },
-        "icon": { "type": "string", "description": "Optional lucide icon name." }
+        "icon": { "type": "string", "description": "Optional lucide icon name." },
+        "visibleInChat": { "type": "boolean", "description": "Whether the persona is visible in the Chat UI dropdown menu (false = Activity-only)." }
       },
       "required": ["persona_id", "display_name", "system_prompt"]
     },

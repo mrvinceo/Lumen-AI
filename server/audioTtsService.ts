@@ -8,10 +8,18 @@ import { getAdminFirestore } from "./documentAiService";
 
 import { GoogleGenAI } from "@google/genai";
 
-const require = createRequire(import.meta.url);
+function loadPdfParsePackage(): any {
+  // In CJS bundles (dist/server.cjs), native `require` is defined; in ESM dev (`tsx server.ts`), fall back to createRequire.
+  if (typeof require === "function") {
+    return require("pdf-parse");
+  }
+  const esmRequire = createRequire(path.join(process.cwd(), "package.json"));
+  return esmRequire("pdf-parse");
+}
+
 let pdfParsePkg: any = null;
 try {
-  pdfParsePkg = require("pdf-parse");
+  pdfParsePkg = loadPdfParsePackage();
 } catch (e) {
   console.warn("[AudioTTS] pdf-parse require error:", e);
 }
@@ -22,7 +30,7 @@ try {
 export async function parsePdfBuffer(buffer: Buffer): Promise<string> {
   if (!pdfParsePkg) {
     try {
-      pdfParsePkg = require("pdf-parse");
+      pdfParsePkg = loadPdfParsePackage();
     } catch (e: any) {
       throw new Error(`PDF parser package unavailable: ${e.message}`);
     }

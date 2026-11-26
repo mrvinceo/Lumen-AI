@@ -18,6 +18,7 @@ import { CitationDot, SourcesFooter, preprocessCitationMarkdown } from "./Citati
 import { AudioToolsModal } from "./AudioToolsModal";
 import { AudioPlayerCard } from "./AudioPlayerCard";
 import { trackEvent } from "../lib/analytics";
+import { sanitizeAndDeduplicateMessages } from "../lib/historySanitizer";
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -233,6 +234,23 @@ export default function ChatWidget({ forceOpen = false, isWidget = false }: { fo
       const snapshotSession = await getDocs(qSession);
       let msgs = snapshotSession.docs.map(doc => ({ id: doc.id, ...doc.data() } as any));
 
+      // Also include legacy activity_${activityId} messages when opening activity_${activityId}_${uid}
+      if (sessionId.startsWith("activity_") && sessionId.endsWith(`_${uid}`)) {
+        const legacyActivitySessionId = sessionId.slice(0, -(uid.length + 1));
+        const qLegacyAct = query(
+          collection(db, "chat_history"),
+          where("userId", "==", uid),
+          where("sessionId", "==", legacyActivitySessionId)
+        );
+        const snapLegacyAct = await getDocs(qLegacyAct);
+        const existingIds = new Set(msgs.map(m => m.id));
+        snapLegacyAct.docs.forEach(d => {
+          if (!existingIds.has(d.id)) {
+            msgs.push({ id: d.id, ...d.data() });
+          }
+        });
+      }
+
       // 2. Fallback to date matching or legacy messages belonging to targetDateKey
       if (msgs.length === 0 || sessionId.startsWith("legacy-") || sessionId === "default") {
         const qRecent = query(
@@ -267,17 +285,7 @@ export default function ChatWidget({ forceOpen = false, isWidget = false }: { fo
         });
       }
 
-      msgs.sort((a, b) => {
-        const timeA = a.createdAt?.seconds || 0;
-        const timeB = b.createdAt?.seconds || 0;
-        if (timeA !== timeB) return timeA - timeB;
-        const nanoA = a.createdAt?.nanoseconds || 0;
-        const nanoB = b.createdAt?.nanoseconds || 0;
-        if (nanoA !== nanoB) return nanoA - nanoB;
-        const fallbackA = a.createdAt?.getTime?.() || 0;
-        const fallbackB = b.createdAt?.getTime?.() || 0;
-        return fallbackA - fallbackB;
-      });
+      msgs = sanitizeAndDeduplicateMessages(msgs);
 
       setMessages(msgs);
     } catch (err) {
@@ -395,7 +403,9 @@ export default function ChatWidget({ forceOpen = false, isWidget = false }: { fo
       const combined = [...dbSessions];
       
       dbLegacySessions.forEach((legSess) => {
-        const alreadyExists = combined.some(s => s.dateKey === legSess.dateKey);
+        const alreadyExists = legSess.id.startsWith("activity_")
+          ? combined.some(s => s.id === legSess.id || (legSess.activityId && s.activityId === legSess.activityId))
+          : combined.some(s => s.dateKey === legSess.dateKey && s.source !== "activity");
         if (!alreadyExists) {
           combined.push(legSess);
         }
@@ -428,20 +438,34 @@ export default function ChatWidget({ forceOpen = false, isWidget = false }: { fo
           collection(db, "chat_history"),
           where("userId", "==", auth.currentUser.uid),
           orderBy("createdAt", "desc"),
-          limit(100)
+          limit(150)
         );
         const snapshot = await getDocs(histQuery);
         
         const grouped: Record<string, any> = {};
-        snapshot.docs.forEach((doc) => {
-          const data = doc.data();
-          if (!data.sessionId || data.sessionId === "default") {
-            const date = data.createdAt ? data.createdAt.toDate() : new Date();
-            const yyyy = date.getFullYear();
-            const mm = String(date.getMonth() + 1).padStart(2, '0');
-            const dd = String(date.getDate()).padStart(2, '0');
-            const dateKey = `${yyyy}-${mm}-${dd}`;
-            
+        snapshot.docs.forEach((docSnap) => {
+          const data = docSnap.data();
+          const date = data.createdAt ? data.createdAt.toDate() : new Date();
+          const yyyy = date.getFullYear();
+          const mm = String(date.getMonth() + 1).padStart(2, '0');
+          const dd = String(date.getDate()).padStart(2, '0');
+          const dateKey = `${yyyy}-${mm}-${dd}`;
+
+          if (typeof data.sessionId === "string" && data.sessionId.startsWith("activity_")) {
+            const sessKey = data.sessionId;
+            if (!grouped[sessKey] || (data.createdAt?.seconds > (grouped[sessKey].createdAt?.seconds || 0))) {
+              grouped[sessKey] = {
+                id: sessKey,
+                title: data.unit && data.unit !== "global" ? data.unit : "Interactive Activity",
+                dateKey,
+                source: "activity",
+                activityId: data.activityId || sessKey.replace(/^activity_/, "").split("_")[0],
+                createdAt: data.createdAt || Timestamp.now(),
+                updatedAt: data.createdAt || Timestamp.now(),
+                isLegacy: true
+              };
+            }
+          } else if (!data.sessionId || data.sessionId === "default") {
             if (!grouped[dateKey] || (data.createdAt?.seconds > (grouped[dateKey].createdAt?.seconds || 0))) {
               const formattedDate = date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
               grouped[dateKey] = {
@@ -1317,10 +1341,16 @@ If the information doesn't directly answer the question, briefly explain what wa
                             className={`text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-full flex-shrink-0 ${
                               sess.source === "staff-assistant"
                                 ? "bg-oca-verdigris/15 text-oca-verdigris"
-                                : "bg-oca-cerulean/15 text-oca-cerulean"
+                                : sess.source === "activity" || sess.id?.startsWith("activity_")
+                                  ? "bg-indigo-100 text-indigo-700"
+                                  : "bg-oca-cerulean/15 text-oca-cerulean"
                             }`}
                           >
-                            {sess.source === "staff-assistant" ? "Staff" : "Lumen"}
+                            {sess.source === "staff-assistant"
+                              ? "Staff"
+                              : sess.source === "activity" || sess.id?.startsWith("activity_")
+                                ? "Activity"
+                                : "Lumen"}
                           </span>
                         </div>
                         <span className="text-[9px] text-gray-400 font-bold uppercase tracking-wider mt-0.5">{dateDisplay}</span>

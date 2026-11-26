@@ -1230,7 +1230,7 @@ async function startServer() {
         });
       }
 
-      const { model, contents, config, personaId, activityId } = req.body;
+      const { model, contents, config, personaId, activityId, clientHandlesHistory } = req.body;
       const modelName = model || "gemini-2.0-flash";
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${activeApiKey}`;
 
@@ -1373,43 +1373,81 @@ async function startServer() {
       // Increment global usage counter
       await incrementUsage();
 
-      // Automatically save conversation in embedded/iframe active activities to User History
-      const uid = req.cookies.lumen_uid;
-      if (uid) {
-        try {
-          const userParts = contents?.filter((c: any) => c.role === "user") || [];
-          const lastUserMsg = userParts[userParts.length - 1];
-          const userText = lastUserMsg?.parts?.[0]?.text;
-          const modelText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-
-          if (userText && modelText) {
-            const firestore = getAdminFirestore();
-            const currentSessionId = activityId ? `activity_${activityId}` : "default";
-
-            const userDocData = {
-              userId: uid,
-              sessionId: currentSessionId,
-              role: "user",
-              parts: [{ text: userText }],
-              createdAt: FieldValue.serverTimestamp(),
-              unit: activityId ? `${activityName}` : "global"
-            };
-
-            const modelDocData = {
-              userId: uid,
-              sessionId: currentSessionId,
-              role: "model",
-              parts: [{ text: modelText }],
-              createdAt: FieldValue.serverTimestamp(),
-              unit: activityId ? `${activityName}` : "global"
-            };
-
-            await firestore.collection("chat_history").add(userDocData);
-            await firestore.collection("chat_history").add(modelDocData);
-            console.log(`Successfully saved activity message turn to chat_history for user: ${uid}`);
+      // Only auto-save on server for Interactive Activity turns when client isn't persisting directly.
+      // Non-activity calls (ChatWidget, StudyPlanner, generateSessionTitle, RAG context turns) must NOT auto-save here,
+      // otherwise internal prompts and duplicate messages leak into chat_history.
+      if (activityId && !clientHandlesHistory) {
+        let uid = req.cookies.lumen_uid as string | undefined;
+        if (!uid) {
+          const authHeader = String(req.headers.authorization || "");
+          const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+          if (token) {
+            try {
+              const decoded = await adminAuth.verifyIdToken(token);
+              uid = decoded.uid;
+            } catch {
+              // ignore invalid optional token
+            }
           }
-        } catch (saveErr) {
-          console.error("Failed to automatically save activity conversation to user chat_history:", saveErr);
+        }
+
+        if (uid) {
+          try {
+            const userParts = Array.isArray(contents) ? contents.filter((c: any) => c.role === "user") : [];
+            const lastUserMsg = userParts[userParts.length - 1];
+            const userText = lastUserMsg?.parts?.[0]?.text;
+            const modelText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+
+            if (userText && modelText) {
+              const firestore = getAdminFirestore();
+              const activitySessionId = `activity_${activityId}_${uid}`;
+              const todayKey = new Date().toISOString().split("T")[0];
+
+              const sessionRef = firestore.collection("chat_sessions").doc(activitySessionId);
+              const existingSession = await sessionRef.get();
+              if (existingSession.exists) {
+                await sessionRef.update({
+                  title: activityName,
+                  unit: activityName,
+                  updatedAt: FieldValue.serverTimestamp(),
+                });
+              } else {
+                await sessionRef.set({
+                  userId: uid,
+                  title: activityName,
+                  dateKey: todayKey,
+                  source: "activity",
+                  activityId,
+                  unit: activityName,
+                  createdAt: FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
+                });
+              }
+
+              await firestore.collection("chat_history").add({
+                userId: uid,
+                sessionId: activitySessionId,
+                activityId,
+                role: "user",
+                parts: [{ text: userText }],
+                createdAt: FieldValue.serverTimestamp(),
+                unit: activityName,
+              });
+
+              await firestore.collection("chat_history").add({
+                userId: uid,
+                sessionId: activitySessionId,
+                activityId,
+                role: "model",
+                parts: [{ text: modelText }],
+                createdAt: FieldValue.serverTimestamp(),
+                unit: activityName,
+              });
+              console.log(`Successfully saved activity turn to chat_history & chat_sessions for user: ${uid}`);
+            }
+          } catch (saveErr) {
+            console.error("Failed to automatically save activity conversation to user chat_history:", saveErr);
+          }
         }
       }
 

@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { db, auth, handleFirestoreError, OperationType } from "../firebase";
 import { collection, query, where, getDocs, Timestamp, addDoc } from "firebase/firestore";
 import { motion, AnimatePresence } from "motion/react";
-import { Bot, User, Clock, MessageSquare, ChevronRight, Calendar, ArrowLeft, FileText, Download } from "lucide-react";
+import { Bot, User, Clock, MessageSquare, ChevronRight, Calendar, ArrowLeft, FileText, Download, Sparkles } from "lucide-react";
 import { Link } from "react-router-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -12,6 +12,7 @@ import { getCachedFile, getMsgTimeKey } from "../lib/mediaCache";
 import MediaCarousel from "./MediaCarousel";
 import { CitationDot, SourcesFooter, preprocessCitationMarkdown } from "./CitationComponents";
 import { AudioPlayerCard } from "./AudioPlayerCard";
+import { sanitizeAndDeduplicateMessages, getMessageTimestampMs } from "../lib/historySanitizer";
 
 interface HistoryMessage {
   id: string;
@@ -108,25 +109,57 @@ function MessageFilesAndCarousel({ msg, previousMsg }: { msg: HistoryMessage; pr
   );
 }
 
+interface ChatSessionDoc {
+  id: string;
+  userId: string;
+  title?: string;
+  dateKey?: string;
+  source?: "lumen" | "staff-assistant" | "activity";
+  activityId?: string;
+  unit?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+interface GroupedHistorySession {
+  key: string;
+  sessionId: string;
+  title: string;
+  dateLabel: string;
+  source: "lumen" | "staff-assistant" | "activity";
+  activityId?: string;
+  latestMs: number;
+  messages: HistoryMessage[];
+}
+
 export default function HistoryView() {
   const [messages, setMessages] = useState<HistoryMessage[]>([]);
+  const [chatSessions, setChatSessions] = useState<ChatSessionDoc[]>([]);
   const [schedules, setSchedules] = useState<StudySchedule[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   
   const [activeTab, setActiveTab] = useState<"chats" | "schedules">("chats");
   
   // Chat navigation states
-  const [selectedSessionDate, setSelectedSessionDate] = useState<string | null>(null);
+  const [selectedSessionKey, setSelectedSessionKey] = useState<string | null>(null);
   
   // Study Schedule navigation states
   const [selectedSchedule, setSelectedSchedule] = useState<StudySchedule | null>(null);
+
+  const toDateKey = (d: Date) => {
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd}`;
+  };
 
   useEffect(() => {
     const fetchHistory = async () => {
       setIsLoading(true);
       try {
-        // 1. Fetch Chat History from Firestore if authenticated
+        // 1. Fetch Chat History & Chat Sessions from Firestore if authenticated
         let chatData: HistoryMessage[] = [];
+        let sessionDocs: ChatSessionDoc[] = [];
         if (auth.currentUser && !auth.currentUser.isAnonymous) {
           console.log("HistoryView: Fetching chat history for user:", auth.currentUser.uid);
           const qChats = query(
@@ -140,32 +173,31 @@ export default function HistoryView() {
             handleFirestoreError(error, OperationType.LIST, "chat_history");
             throw error;
           }
-          chatData = chatSnapshot.docs
-            .map(doc => ({
-              id: doc.id,
-              ...doc.data()
-            } as HistoryMessage));
+          chatData = chatSnapshot.docs.map(docSnap => ({
+            id: docSnap.id,
+            ...docSnap.data()
+          } as HistoryMessage));
+
+          // Also load chat_sessions so Interactive Activities and named sessions display with their proper titles
+          try {
+            const qSessions = query(
+              collection(db, "chat_sessions"),
+              where("userId", "==", auth.currentUser.uid)
+            );
+            const sessSnap = await getDocs(qSessions);
+            sessionDocs = sessSnap.docs.map(docSnap => ({
+              id: docSnap.id,
+              ...docSnap.data()
+            } as ChatSessionDoc));
+          } catch (sessErr) {
+            console.warn("HistoryView: Could not fetch chat_sessions:", sessErr);
+          }
         }
 
-        chatData.sort((a, b) => {
-          const timeA = a.createdAt?.seconds || 0;
-          const timeB = b.createdAt?.seconds || 0;
-          return timeB - timeA; // Descending
-        });
-        
-        setMessages(chatData);
-
-        // Pre-select most recent chat date if any exist
-        const grouped = chatData.reduce((acc, msg) => {
-          const date = msg.createdAt?.toDate().toLocaleDateString() || "Unknown Date";
-          if (!acc[date]) acc[date] = [];
-          acc[date].push(msg);
-          return acc;
-        }, {} as Record<string, HistoryMessage[]>);
-        const datesList = Object.keys(grouped);
-        if (datesList.length > 0) {
-          setSelectedSessionDate(datesList[0]);
-        }
+        // Clean leaked internal/system prompts and duplicate messages
+        const cleanedChats = sanitizeAndDeduplicateMessages(chatData);
+        setMessages(cleanedChats);
+        setChatSessions(sessionDocs);
 
         // 2. Fetch Study Schedules from Firestore if authenticated
         let remoteScheds: StudySchedule[] = [];
@@ -276,43 +308,110 @@ export default function HistoryView() {
     return () => unsubscribe();
   }, []);
 
-  // Group messages by date to simulate "sessions"
-  const groupedHistory = messages.reduce((acc, msg) => {
-    const date = msg.createdAt?.toDate().toLocaleDateString() || "Unknown Date";
-    if (!acc[date]) acc[date] = [];
-    acc[date].push(msg);
-    return acc;
-  }, {} as Record<string, HistoryMessage[]>);
-
-  // Ensure messages inside each day's session are sorted chronologically (ascending)
-  Object.keys(groupedHistory).forEach((date) => {
-    groupedHistory[date].sort((a, b) => {
-      const timeA = a.createdAt?.seconds || 0;
-      const timeB = b.createdAt?.seconds || 0;
-      if (timeA !== timeB) return timeA - timeB;
-      const nanoA = a.createdAt?.nanoseconds || 0;
-      const nanoB = b.createdAt?.nanoseconds || 0;
-      return nanoA - nanoB;
-    });
+  // Build grouped sessions (preserving Interactive Activities, named sessions, and legacy date groups)
+  const sessionMapById = new Map<string, ChatSessionDoc>();
+  const nonActivitySessionByDateKey = new Map<string, ChatSessionDoc>();
+  chatSessions.forEach((s) => {
+    sessionMapById.set(s.id, s);
+    if (s.dateKey && s.source !== "activity" && !s.id.startsWith("activity_")) {
+      const existing = nonActivitySessionByDateKey.get(s.dateKey);
+      if (!existing) {
+        nonActivitySessionByDateKey.set(s.dateKey, s);
+      }
+    }
   });
 
-  const dates = Object.keys(groupedHistory);
+  const groupedSessionsMap = new Map<string, GroupedHistorySession>();
+  const currentUid = auth.currentUser?.uid || "";
 
-  const handleSelectDate = (date: string) => {
-    setSelectedSessionDate(date);
-    const msgs = groupedHistory[date];
+  messages.forEach((msg) => {
+    const msgDateObj = msg.createdAt?.toDate ? msg.createdAt.toDate() : new Date();
+    const dateKey = toDateKey(msgDateObj);
+    const dateLabel = msgDateObj.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+    const msgMs = getMessageTimestampMs(msg.createdAt);
+
+    let rawSessionId = msg.sessionId || "default";
+    // Normalize legacy activity_${activityId} into activity_${activityId}_${uid} when matching user session exists
+    if (rawSessionId.startsWith("activity_") && currentUid && !rawSessionId.endsWith(`_${currentUid}`)) {
+      const scopedId = `${rawSessionId}_${currentUid}`;
+      if (sessionMapById.has(scopedId)) {
+        rawSessionId = scopedId;
+      }
+    }
+
+    let groupKey = rawSessionId;
+    let matchedSession = rawSessionId !== "default" ? sessionMapById.get(rawSessionId) : undefined;
+
+    if (!rawSessionId || rawSessionId === "default") {
+      const dateSession = nonActivitySessionByDateKey.get(dateKey);
+      if (dateSession) {
+        matchedSession = dateSession;
+        groupKey = dateSession.id;
+      } else {
+        groupKey = `legacy-${dateKey}`;
+      }
+    }
+
+    const isActivity =
+      matchedSession?.source === "activity" ||
+      groupKey.startsWith("activity_") ||
+      Boolean((msg as any).activityId);
+
+    const source: "lumen" | "staff-assistant" | "activity" = isActivity
+      ? "activity"
+      : matchedSession?.source === "staff-assistant"
+        ? "staff-assistant"
+        : "lumen";
+
+    const fallbackTitle = isActivity
+      ? (msg.unit && msg.unit !== "global" ? msg.unit : "Interactive Activity")
+      : `Session of ${dateLabel}`;
+
+    const existingGroup = groupedSessionsMap.get(groupKey);
+    if (existingGroup) {
+      existingGroup.messages.push(msg);
+      if (msgMs > existingGroup.latestMs) {
+        existingGroup.latestMs = msgMs;
+      }
+    } else {
+      groupedSessionsMap.set(groupKey, {
+        key: groupKey,
+        sessionId: matchedSession?.id || groupKey,
+        title: matchedSession?.title || fallbackTitle,
+        dateLabel,
+        source,
+        activityId: matchedSession?.activityId || (msg as any).activityId,
+        latestMs: msgMs,
+        messages: [msg],
+      });
+    }
+  });
+
+  const historySessions = Array.from(groupedSessionsMap.values())
+    .map((sess) => ({
+      ...sess,
+      messages: sanitizeAndDeduplicateMessages(sess.messages),
+    }))
+    .filter((sess) => sess.messages.length > 0)
+    .sort((a, b) => b.latestMs - a.latestMs);
+
+  const activeSession =
+    historySessions.find((s) => s.key === selectedSessionKey) ||
+    (historySessions.length > 0 ? historySessions[0] : null);
+
+  const handleSelectSession = (sess: GroupedHistorySession) => {
+    setSelectedSessionKey(sess.key);
+    const msgs = sess.messages;
     if (msgs && msgs.length > 0) {
-      const msgsWithSession = msgs.filter((m: any) => m.sessionId && m.sessionId !== "default");
-      const sessionId = msgsWithSession.length > 0 ? msgsWithSession[0].sessionId : null;
       const firstMsg = msgs[0];
-      const timestamp = firstMsg.createdAt 
-        ? { seconds: firstMsg.createdAt.seconds, nanoseconds: firstMsg.createdAt.nanoseconds } 
+      const timestamp = firstMsg.createdAt
+        ? { seconds: firstMsg.createdAt.seconds, nanoseconds: firstMsg.createdAt.nanoseconds }
         : null;
-        
+
       window.dispatchEvent(new CustomEvent("LUMEN_SELECT_SESSION", {
         detail: {
-          date,
-          sessionId,
+          date: sess.dateLabel,
+          sessionId: sess.sessionId,
           timestamp
         }
       }));
@@ -594,15 +693,17 @@ export default function HistoryView() {
     }
   };
 
-  const downloadSessionAsText = (date: string) => {
-    const msgs = groupedHistory[date];
+  const downloadSessionAsText = (sess: GroupedHistorySession) => {
+    const msgs = sess.messages;
     if (!msgs || msgs.length === 0) return;
 
     let content = "";
     content += "=========================================================================\n";
     content += "                       LUMEN CONVERSATION TRANSCRIPT                     \n";
     content += "=========================================================================\n";
-    content += `Session Date  : ${date}\n`;
+    content += `Session Title : ${sess.title}\n`;
+    content += `Session Type  : ${sess.source === "activity" ? "Interactive Activity" : sess.source === "staff-assistant" ? "Staff Assistant" : "Lumen Chat"}\n`;
+    content += `Session Date  : ${sess.dateLabel}\n`;
     content += `Export Date   : ${new Date().toLocaleString()}\n`;
     content += `User Email    : ${auth.currentUser?.email || "Anonymous User"}\n`;
     content += `Total Messages: ${msgs.length}\n`;
@@ -663,8 +764,9 @@ export default function HistoryView() {
     const link = document.createElement("a");
     link.href = url;
     
-    const formattedDate = date.replace(/[\/:]/g, "-");
-    link.download = `Lumen_Chat_Session_${formattedDate}.txt`;
+    const safeTitle = sess.title.replace(/[^a-z0-9-_]+/gi, "_").replace(/^_+|_+$/g, "");
+    const formattedDate = sess.dateLabel.replace(/[\/:,\s]+/g, "-");
+    link.download = `Lumen_${safeTitle || "Chat_Session"}_${formattedDate}.txt`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -746,54 +848,87 @@ export default function HistoryView() {
 
         {/* --- CHATS TAB CONTENT --- */}
         {activeTab === "chats" && (
-          dates.length === 0 ? (
+          historySessions.length === 0 ? (
             <div className="text-center py-32 bg-gray-50 rounded-[3rem] border-2 border-dashed border-gray-200">
               <Bot size={48} className="mx-auto text-gray-300 mb-4" />
               <p className="text-xl text-gray-500 font-bold uppercase tracking-tight">No conversations found yet.</p>
-              <p className="text-gray-400 mt-2">Start a chat via the widget to begin your history.</p>
+              <p className="text-gray-400 mt-2">Start a chat via the widget or an Interactive Activity to begin your history.</p>
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-4 gap-10">
-              {/* Sidebar with Dates */}
+              {/* Sidebar with Sessions & Activities */}
               <div className="lg:col-span-1 space-y-3">
-                <p className="text-[10px] font-black uppercase tracking-[0.2em] text-oca-blue/40 ml-2 mb-4">Chat Sessions</p>
+                <p className="text-[10px] font-black uppercase tracking-[0.2em] text-oca-blue/40 ml-2 mb-4">Chat &amp; Activity Sessions</p>
                 <div className="max-h-[600px] overflow-y-auto pr-2 space-y-2">
-                  {dates.map(date => (
-                    <button
-                      key={date}
-                      onClick={() => handleSelectDate(date)}
-                      className={`w-full text-left p-5 rounded-2xl border-2 transition-all flex items-center justify-between group cursor-pointer ${
-                        selectedSessionDate === date 
-                          ? "bg-oca-yellow border-oca-blue shadow-[4px_4px_0px_0px_rgba(6,6,69,1)] text-oca-blue" 
-                          : "bg-white border-transparent hover:border-oca-blue/10 text-gray-500"
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        <Calendar size={18} className={selectedSessionDate === date ? "text-oca-blue" : "text-gray-350"} />
-                        <span className="font-bold text-sm tracking-tight">{date}</span>
-                      </div>
-                      <ChevronRight size={16} className={`transition-transform ${selectedSessionDate === date ? "rotate-90" : "group-hover:translate-x-1"}`} />
-                    </button>
-                  ))}
+                  {historySessions.map(sess => {
+                    const isSelected = activeSession?.key === sess.key;
+                    return (
+                      <button
+                        key={sess.key}
+                        onClick={() => handleSelectSession(sess)}
+                        className={`w-full text-left p-4 rounded-2xl border-2 transition-all flex items-center justify-between gap-2 group cursor-pointer ${
+                          isSelected
+                            ? "bg-oca-yellow border-oca-blue shadow-[4px_4px_0px_0px_rgba(6,6,69,1)] text-oca-blue" 
+                            : "bg-white border-transparent hover:border-oca-blue/10 text-gray-600"
+                        }`}
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          {sess.source === "activity" ? (
+                            <Sparkles size={16} className={`mt-0.5 shrink-0 ${isSelected ? "text-oca-blue" : "text-indigo-500"}`} />
+                          ) : (
+                            <Calendar size={16} className={`mt-0.5 shrink-0 ${isSelected ? "text-oca-blue" : "text-gray-350"}`} />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="font-bold text-sm tracking-tight truncate">{sess.title}</div>
+                            <div className="flex items-center gap-1.5 mt-1">
+                              <span
+                                className={`text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded-full ${
+                                  sess.source === "activity"
+                                    ? "bg-indigo-100 text-indigo-700"
+                                    : sess.source === "staff-assistant"
+                                      ? "bg-oca-verdigris/15 text-oca-verdigris"
+                                      : "bg-oca-blue-tint text-oca-blue"
+                                }`}
+                              >
+                                {sess.source === "activity" ? "Activity" : sess.source === "staff-assistant" ? "Staff" : "Lumen"}
+                              </span>
+                              <span className="text-[10px] text-gray-500 font-semibold truncate">{sess.dateLabel}</span>
+                            </div>
+                          </div>
+                        </div>
+                        <ChevronRight size={16} className={`shrink-0 transition-transform ${isSelected ? "rotate-90" : "group-hover:translate-x-1"}`} />
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
               {/* Chat Transcript */}
               <div className="lg:col-span-3">
                 <AnimatePresence mode="wait">
-                  {selectedSessionDate ? (
+                  {activeSession ? (
                     <motion.div
-                      key={selectedSessionDate}
+                      key={activeSession.key}
                       initial={{ opacity: 0, x: 20 }}
                       animate={{ opacity: 1, x: 0 }}
                       exit={{ opacity: 0, x: -20 }}
                       className="space-y-6"
                     >
                       <div className="flex items-center justify-between border-b pb-4 mb-8 flex-wrap gap-4">
-                         <h2 className="text-xl font-black uppercase tracking-tight">{selectedSessionDate} Transcript</h2>
+                         <div>
+                           <div className="flex items-center gap-2 mb-1">
+                             <h2 className="text-xl font-black uppercase tracking-tight">{activeSession.title}</h2>
+                             {activeSession.source === "activity" && (
+                               <span className="px-2.5 py-0.5 bg-indigo-100 text-indigo-700 rounded-full text-[10px] font-black uppercase tracking-wider">
+                                 Interactive Activity
+                               </span>
+                             )}
+                           </div>
+                           <p className="text-xs text-gray-400 font-bold uppercase tracking-wider">{activeSession.dateLabel} Transcript</p>
+                         </div>
                          <div className="flex items-center gap-3">
                            <button
-                             onClick={() => downloadSessionAsText(selectedSessionDate)}
+                             onClick={() => downloadSessionAsText(activeSession)}
                              className="px-4 py-2 bg-oca-yellow text-oca-blue hover:bg-white rounded-xl font-black text-xs uppercase tracking-wider flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer shadow-md border-2 border-oca-blue"
                              title="Download this session transcript as a formatted text file"
                            >
@@ -801,11 +936,11 @@ export default function HistoryView() {
                              Download Text
                            </button>
                            <span className="px-3 py-1.5 bg-gray-100 rounded-lg text-[10px] font-bold text-gray-500 uppercase tracking-widest leading-none border border-gray-200">
-                              {groupedHistory[selectedSessionDate].length} Messages
+                              {activeSession.messages.length} Messages
                            </span>
                          </div>
                       </div>
-                      {groupedHistory[selectedSessionDate].map((msg, idx, arr) => (
+                      {activeSession.messages.map((msg, idx, arr) => (
                         <div 
                           key={msg.id} 
                           className={`flex gap-4 ${msg.role === "user" ? "flex-row-reverse" : ""}`}
@@ -860,7 +995,7 @@ export default function HistoryView() {
                     </motion.div>
                   ) : (
                     <div className="h-[400px] flex items-center justify-center bg-gray-50 rounded-[3rem] border-2 border-dashed border-gray-200">
-                      <p className="text-gray-400 font-bold uppercase tracking-widest text-sm">Select a date to view transcript</p>
+                      <p className="text-gray-400 font-bold uppercase tracking-widest text-sm">Select a session to view transcript</p>
                     </div>
                   )}
                 </AnimatePresence>

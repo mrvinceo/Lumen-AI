@@ -56,10 +56,28 @@
         "parts": { "type": "array", "description": "The message parts (text)." },
         "createdAt": { "type": "string", "format": "date-time", "description": "When the message was sent." },
         "unit": { "type": "string", "description": "The unit context." },
+        "sessionId": { "type": "string", "description": "The owning chat session ID." },
+        "activityId": { "type": "string", "description": "Optional Interactive Activity ID." },
         "sources": { "type": "array", "description": "Optional sources cited by the model." },
         "files": { "type": "array", "description": "Metadata about files attached." }
       },
       "required": ["userId", "role", "parts", "createdAt"]
+    },
+    "ChatSession": {
+      "title": "Chat Session",
+      "description": "A conversation session grouping chat history messages.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "The user ID who owns this session." },
+        "title": { "type": "string", "description": "Display title of the chat or activity session." },
+        "dateKey": { "type": "string", "description": "YYYY-MM-DD date key." },
+        "source": { "type": "string", "enum": ["lumen", "staff-assistant", "activity"], "description": "Where the session originated." },
+        "activityId": { "type": "string", "description": "Optional Interactive Activity ID." },
+        "unit": { "type": "string", "description": "Optional unit or activity name." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "When the session was created." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "When the session was last active." }
+      },
+      "required": ["userId", "title", "dateKey"]
     },
     "FeedbackTheme": {
       "title": "Feedback Theme",
@@ -188,6 +206,7 @@
     "/folders/{folderId}": { "schema": "Folder", "description": "Indexed GDrive folders." },
     "/chunks/{chunkId}": { "schema": "DocumentChunk", "description": "Vector chunks for search." },
     "/chat_history/{msgId}": { "schema": "ChatMessage", "description": "Flat chat history messages." },
+    "/chat_sessions/{sessionId}": { "schema": "ChatSession", "description": "Grouped chat and activity sessions." },
     "/feedbackThemes/{themeId}": { "schema": "FeedbackTheme", "description": "Themes for creative feedback." },
     "/moodleUnits/{unitId}": { "schema": "MoodleUnit", "description": "Catalogued Moodle units." },
     "/settings/{settingId}": { "schema": "Setting", "description": "Global application settings." },

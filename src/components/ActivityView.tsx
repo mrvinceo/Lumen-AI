@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { useParams, Link } from "react-router-dom";
-import { doc, getDoc } from "firebase/firestore";
-import { db } from "../firebase";
+import { doc, getDoc, setDoc, updateDoc, addDoc, collection, serverTimestamp } from "firebase/firestore";
+import { db, auth } from "../firebase";
 import { Loader2, Send, Bot, User, Sparkles, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 
@@ -112,13 +112,21 @@ export default function ActivityView() {
           parts: [{ text: m.text }]
         }));
 
+      const activeUser = auth.currentUser;
+      const clientHandlesHistory = Boolean(activeUser);
+      const idToken = activeUser ? await activeUser.getIdToken().catch(() => "") : "";
+
       const res = await fetch("/api/gemini/generateContent", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {})
+        },
         body: JSON.stringify({
           model: "gemini-3-flash-preview",
           contents: apiContents,
-          activityId: activityId
+          activityId: activityId,
+          clientHandlesHistory
         })
       });
 
@@ -137,6 +145,63 @@ export default function ActivityView() {
           text: text
         }
       ]);
+
+      // Persist Interactive Activity conversation directly into Firestore chat_sessions & chat_history
+      if (activeUser) {
+        try {
+          const uid = activeUser.uid;
+          const activitySessionId = `activity_${activityId}_${uid}`;
+          const activityTitle = activity?.name || "Interactive Activity";
+          const now = new Date();
+          const dateKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+
+          const sessionRef = doc(db, "chat_sessions", activitySessionId);
+          const sessionSnap = await getDoc(sessionRef);
+          if (sessionSnap.exists()) {
+            await updateDoc(sessionRef, {
+              title: activityTitle,
+              unit: activityTitle,
+              source: "activity",
+              activityId,
+              dateKey,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await setDoc(sessionRef, {
+              userId: uid,
+              title: activityTitle,
+              dateKey,
+              source: "activity",
+              activityId,
+              unit: activityTitle,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          await addDoc(collection(db, "chat_history"), {
+            userId: uid,
+            sessionId: activitySessionId,
+            activityId,
+            role: "user",
+            parts: [{ text: userQuery }],
+            createdAt: serverTimestamp(),
+            unit: activityTitle,
+          });
+
+          await addDoc(collection(db, "chat_history"), {
+            userId: uid,
+            sessionId: activitySessionId,
+            activityId,
+            role: "model",
+            parts: [{ text }],
+            createdAt: serverTimestamp(),
+            unit: activityTitle,
+          });
+        } catch (saveErr) {
+          console.error("Failed to save activity turn to history:", saveErr);
+        }
+      }
     } catch (err) {
       console.error("Error communicating with Lumen activity:", err);
       setMessages(prev => [
